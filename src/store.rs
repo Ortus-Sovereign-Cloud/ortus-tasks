@@ -1,15 +1,19 @@
 //! The tasks store: projects (a name and their members), tasks in a
 //! project (title, notes, who does it, when it is due, which column it is
-//! in, its place there) and each task's checklist.
+//! in, its place there), each task's checklist, the project's labels on
+//! its tasks, comments on a task and who finished it.
 
 use ortus_core::storage::{AsyncStore, AsyncTx, Migration, Row, StoreResult, Value};
 
+use std::collections::HashMap;
+
 use serde_json::{json, Value as Json};
 
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "projects, tasks, checklists",
-    sql: "CREATE TABLE tasks_projects (
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "projects, tasks, checklists",
+        sql: "CREATE TABLE tasks_projects (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         owner_id TEXT NOT NULL,
@@ -45,7 +49,35 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
         done BIGINT NOT NULL,
         PRIMARY KEY (task_id, n)
     )",
-}];
+    },
+    Migration {
+        version: 2,
+        name: "labels, comments, who finished a task",
+        sql: "CREATE TABLE tasks_labels (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        colour TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+    );
+    CREATE INDEX tasks_labels_project ON tasks_labels (project_id);
+    CREATE TABLE tasks_item_labels (
+        task_id TEXT NOT NULL,
+        label_id TEXT NOT NULL,
+        PRIMARY KEY (task_id, label_id)
+    );
+    CREATE INDEX tasks_item_labels_label ON tasks_item_labels (label_id);
+    CREATE TABLE tasks_comments (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        author_id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        created_at BIGINT NOT NULL
+    );
+    CREATE INDEX tasks_comments_task ON tasks_comments (task_id, created_at);
+    ALTER TABLE tasks_items ADD COLUMN done_by TEXT",
+    },
+];
 
 /// The columns of a project's board, in order.
 pub const STATES: [&str; 4] = ["todo", "doing", "waiting", "done"];
@@ -54,6 +86,13 @@ pub const STATES: [&str; 4] = ["todo", "doing", "waiting", "done"];
 pub const MAX_TASKS: i64 = 5000;
 pub const MAX_CHECKS: i64 = 100;
 pub const MAX_MEMBERS: i64 = 500;
+/// Labels in one project, on one task; comments on one task.
+pub const MAX_LABELS: usize = 50;
+pub const MAX_TASK_LABELS: usize = 10;
+pub const MAX_COMMENTS: i64 = 500;
+
+/// The colours a label can have (the client draws each with a class).
+pub const PALETTE: [&str; 6] = ["teal", "orange", "blue", "lime", "red", "violet"];
 
 pub fn now() -> i64 {
     ortus_core::program::now_ms()
@@ -164,7 +203,7 @@ pub async fn create_project(
     Ok(id)
 }
 
-pub const TASK_COLUMNS: &str = "id, project_id, title, notes, assignee_id, due_at, state, position, created_by, created_at, updated_at, done_at, source";
+pub const TASK_COLUMNS: &str = "id, project_id, title, notes, assignee_id, due_at, state, position, created_by, created_at, updated_at, done_at, source, done_by";
 
 pub struct Task {
     pub id: String,
@@ -180,6 +219,8 @@ pub struct Task {
     pub updated_at: i64,
     pub done_at: Option<i64>,
     pub source: Option<String>,
+    /// Who moved it to done (while it is done).
+    pub done_by: Option<String>,
 }
 
 pub fn task_of(r: &Row) -> Task {
@@ -197,6 +238,7 @@ pub fn task_of(r: &Row) -> Task {
         updated_at: r.int(10).unwrap_or(0),
         done_at: r.int(11),
         source: r.text(12).map(str::to_string),
+        done_by: r.text(13).map(str::to_string),
     }
 }
 
@@ -252,6 +294,30 @@ pub async fn next_position(tx: &mut dyn AsyncTx, project: &str, state: &str) -> 
         + 1024)
 }
 
+/// The place a card takes when it comes into a column without a place:
+/// the end, but the top of Done (the newest finished first, so the
+/// column's first few cards are the latest). Within a column, a card
+/// without a place goes to the end (next_position).
+pub async fn arrival_position(
+    tx: &mut dyn AsyncTx,
+    project: &str,
+    state: &str,
+) -> StoreResult<i64> {
+    if state != "done" {
+        return next_position(tx, project, state).await;
+    }
+    Ok(tx
+        .query(
+            "SELECT CAST(COALESCE(MIN(position), 0) AS BIGINT) FROM tasks_items WHERE project_id = $1 AND state = $2",
+            &[project.into(), state.into()],
+        )
+        .await?
+        .first()
+        .and_then(|r| r.int(0))
+        .unwrap_or(0)
+        - 1024)
+}
+
 pub async fn count_in(s: &dyn AsyncStore, project: &str) -> StoreResult<i64> {
     Ok(s.query(
         "SELECT COUNT(*) FROM tasks_items WHERE project_id = $1",
@@ -288,7 +354,7 @@ pub async fn checks(s: &dyn AsyncStore, task: &str) -> StoreResult<Vec<Check>> {
 pub async fn check_counts(
     s: &dyn AsyncStore,
     project: &str,
-) -> StoreResult<std::collections::HashMap<String, (i64, i64)>> {
+) -> StoreResult<HashMap<String, (i64, i64)>> {
     Ok(s.query(
         "SELECT c.task_id, CAST(SUM(c.done) AS BIGINT), COUNT(*) FROM tasks_checks c
          JOIN tasks_items t ON t.id = c.task_id WHERE t.project_id = $1 GROUP BY c.task_id",
@@ -303,6 +369,242 @@ pub async fn check_counts(
         )
     })
     .collect())
+}
+
+pub struct Label {
+    pub id: String,
+    pub name: String,
+    pub colour: String,
+}
+
+impl Label {
+    pub fn json(&self) -> Json {
+        json!({"id": self.id, "name": self.name, "colour": self.colour})
+    }
+}
+
+/// A project's labels, by name.
+pub async fn labels(s: &dyn AsyncStore, project: &str) -> StoreResult<Vec<Label>> {
+    Ok(s.query(
+        "SELECT id, name, colour FROM tasks_labels WHERE project_id = $1 ORDER BY name, id",
+        &[project.into()],
+    )
+    .await?
+    .iter()
+    .map(|r| Label {
+        id: r.text(0).map(str::to_string).unwrap_or_default(),
+        name: r.text(1).map(str::to_string).unwrap_or_default(),
+        colour: r.text(2).map(str::to_string).unwrap_or_default(),
+    })
+    .collect())
+}
+
+/// The label ids on each task of a project (or of one task).
+pub async fn task_labels(
+    s: &dyn AsyncStore,
+    project: &str,
+    task: Option<&str>,
+) -> StoreResult<HashMap<String, Vec<String>>> {
+    let rows = match task {
+        Some(t) => {
+            s.query(
+                "SELECT task_id, label_id FROM tasks_item_labels WHERE task_id = $1",
+                &[t.into()],
+            )
+            .await?
+        }
+        None => {
+            s.query(
+                "SELECT i.task_id, i.label_id FROM tasks_item_labels i
+                 JOIN tasks_items t ON t.id = i.task_id WHERE t.project_id = $1",
+                &[project.into()],
+            )
+            .await?
+        }
+    };
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for r in rows {
+        if let (Some(t), Some(l)) = (r.text(0), r.text(1)) {
+            out.entry(t.to_string()).or_default().push(l.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// A label asked for on a task: by name, with a colour when it is new.
+pub struct LabelIn {
+    pub name: String,
+    pub colour: Option<String>,
+}
+
+/// Puts these labels (by name, case aside) on a task, in place of the
+/// ones it had; a name the project has no label for yet becomes one, in
+/// the colour asked for or the next of the palette. The caller checked
+/// the names and the counts.
+pub async fn set_labels(
+    tx: &mut dyn AsyncTx,
+    project: &str,
+    task: &str,
+    wanted: &[LabelIn],
+) -> StoreResult<()> {
+    let mut have: Vec<(String, String, String)> = tx
+        .query(
+            "SELECT id, name, colour FROM tasks_labels WHERE project_id = $1",
+            &[project.into()],
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            (
+                r.text(0).map(str::to_string).unwrap_or_default(),
+                r.text(1).map(str::to_string).unwrap_or_default(),
+                r.text(2).map(str::to_string).unwrap_or_default(),
+            )
+        })
+        .collect();
+    tx.execute(
+        "DELETE FROM tasks_item_labels WHERE task_id = $1",
+        &[task.into()],
+    )
+    .await?;
+    let mut put: Vec<String> = Vec::new();
+    for w in wanted {
+        let found = have
+            .iter()
+            .find(|(_, n, _)| n.to_lowercase() == w.name.to_lowercase())
+            .map(|(id, _, _)| id.clone());
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let id = new_id("l");
+                let colour = w
+                    .colour
+                    .clone()
+                    .filter(|c| PALETTE.contains(&c.as_str()))
+                    .unwrap_or_else(|| {
+                        // The first colour no label has yet; then round again.
+                        PALETTE
+                            .iter()
+                            .find(|p| !have.iter().any(|(_, _, c)| c == *p))
+                            .unwrap_or(&PALETTE[have.len() % PALETTE.len()])
+                            .to_string()
+                    });
+                tx.execute(
+                    "INSERT INTO tasks_labels (id, project_id, name, colour, created_at) VALUES ($1, $2, $3, $4, $5)",
+                    &[
+                        id.as_str().into(),
+                        project.into(),
+                        w.name.as_str().into(),
+                        colour.as_str().into(),
+                        now().into(),
+                    ],
+                )
+                .await?;
+                have.push((id.clone(), w.name.clone(), colour));
+                id
+            }
+        };
+        if !put.contains(&id) {
+            tx.execute(
+                "INSERT INTO tasks_item_labels (task_id, label_id) VALUES ($1, $2)",
+                &[task.into(), id.as_str().into()],
+            )
+            .await?;
+            put.push(id);
+        }
+    }
+    Ok(())
+}
+
+/// How many labels a project has, and which of these names it lacks.
+pub async fn label_room(
+    s: &dyn AsyncStore,
+    project: &str,
+    names: &[&str],
+) -> StoreResult<(usize, usize)> {
+    let have: Vec<String> = s
+        .query(
+            "SELECT name FROM tasks_labels WHERE project_id = $1",
+            &[project.into()],
+        )
+        .await?
+        .iter()
+        .filter_map(|r| r.text(0).map(str::to_lowercase))
+        .collect();
+    let mut new: Vec<String> = Vec::new();
+    for n in names {
+        let n = n.to_lowercase();
+        if !have.contains(&n) && !new.contains(&n) {
+            new.push(n);
+        }
+    }
+    Ok((have.len(), new.len()))
+}
+
+pub struct Comment {
+    pub id: String,
+    pub author: String,
+    pub text: String,
+    pub created_at: i64,
+}
+
+pub async fn comments(s: &dyn AsyncStore, task: &str) -> StoreResult<Vec<Comment>> {
+    Ok(s.query(
+        "SELECT id, author_id, text, created_at FROM tasks_comments WHERE task_id = $1 ORDER BY created_at, id",
+        &[task.into()],
+    )
+    .await?
+    .iter()
+    .map(|r| Comment {
+        id: r.text(0).map(str::to_string).unwrap_or_default(),
+        author: r.text(1).map(str::to_string).unwrap_or_default(),
+        text: r.text(2).map(str::to_string).unwrap_or_default(),
+        created_at: r.int(3).unwrap_or(0),
+    })
+    .collect())
+}
+
+/// How many comments a task has and who wrote the last one.
+#[derive(Clone, Default)]
+pub struct CommentStats {
+    pub count: i64,
+    pub last_by: Option<String>,
+    pub last_at: i64,
+}
+
+/// The comment counts and last commenters of a project's tasks (or of one task).
+pub async fn comment_stats(
+    s: &dyn AsyncStore,
+    project: &str,
+    task: Option<&str>,
+) -> StoreResult<HashMap<String, CommentStats>> {
+    let rows = match task {
+        Some(t) => {
+            s.query(
+                "SELECT task_id, author_id, created_at FROM tasks_comments WHERE task_id = $1 ORDER BY created_at, id",
+                &[t.into()],
+            )
+            .await?
+        }
+        None => {
+            s.query(
+                "SELECT c.task_id, c.author_id, c.created_at FROM tasks_comments c
+                 JOIN tasks_items t ON t.id = c.task_id WHERE t.project_id = $1
+                 ORDER BY c.created_at, c.id",
+                &[project.into()],
+            )
+            .await?
+        }
+    };
+    let mut out: HashMap<String, CommentStats> = HashMap::new();
+    for r in rows {
+        let Some(t) = r.text(0) else { continue };
+        let e = out.entry(t.to_string()).or_default();
+        e.count += 1;
+        e.last_by = r.text(1).filter(|a| !a.is_empty()).map(str::to_string);
+        e.last_at = r.int(2).unwrap_or(0);
+    }
+    Ok(out)
 }
 
 pub fn task_json(t: &Task, checks: Option<&[Check]>, counts: Option<(i64, i64)>) -> Json {
@@ -320,6 +622,7 @@ pub fn task_json(t: &Task, checks: Option<&[Check]>, counts: Option<(i64, i64)>)
         "updatedAt": t.updated_at,
         "doneAt": t.done_at,
         "source": t.source,
+        "doneBy": t.done_by,
     });
     if let Some(c) = checks {
         v["checks"] = c
@@ -358,6 +661,17 @@ pub async fn forget(tx: &mut dyn AsyncTx, user: &str) -> StoreResult<()> {
     .await?;
     tx.execute(
         "UPDATE tasks_items SET created_by = '' WHERE created_by = $1",
+        &[user.into()],
+    )
+    .await?;
+    tx.execute(
+        "UPDATE tasks_items SET done_by = NULL WHERE done_by = $1",
+        &[user.into()],
+    )
+    .await?;
+    // Their comments go (as in documents).
+    tx.execute(
+        "DELETE FROM tasks_comments WHERE author_id = $1",
         &[user.into()],
     )
     .await?;
@@ -402,12 +716,13 @@ pub async fn forget(tx: &mut dyn AsyncTx, user: &str) -> StoreResult<()> {
                     .collect();
                 // Their search entries are the person's: the core forgets them.
                 for id in ids {
-                    tx.execute(
-                        "DELETE FROM tasks_checks WHERE task_id = $1",
-                        &[id.as_str().into()],
-                    )
-                    .await?;
+                    delete_task_parts(&mut *tx, &id).await?;
                 }
+                tx.execute(
+                    "DELETE FROM tasks_labels WHERE project_id = $1",
+                    &[p.as_str().into()],
+                )
+                .await?;
                 tx.execute(
                     "DELETE FROM tasks_items WHERE project_id = $1",
                     &[p.as_str().into()],
@@ -420,6 +735,18 @@ pub async fn forget(tx: &mut dyn AsyncTx, user: &str) -> StoreResult<()> {
                 .await?;
             }
         }
+    }
+    Ok(())
+}
+
+/// A task's checklist, labels and comments (before the task itself goes).
+pub async fn delete_task_parts(tx: &mut dyn AsyncTx, task: &str) -> StoreResult<()> {
+    for table in ["tasks_checks", "tasks_item_labels", "tasks_comments"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE task_id = $1"),
+            &[task.into()],
+        )
+        .await?;
     }
     Ok(())
 }

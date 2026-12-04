@@ -1,12 +1,22 @@
 // Tasks (board WebTasks): a project's board in four columns, its list,
 // a timeline by due time, and one's own tasks; a task opens in a dialog
-// with its notes, who does it, when it is due and its checklist.
-import { ApiError, LitElement, LocalizeController, call, controls, css, customElement, html, nothing, state, type TemplateResult } from "ortus-kit";
+// with its notes, who does it, when it is due, its labels, its checklist
+// and its comments. Cards move by mouse, or on the board by keyboard:
+// Space picks a card up, the arrows carry it, Space drops it, Escape
+// puts it back; a live region says each step.
+import { ApiError, LitElement, LocalizeController, call, controls, css, customElement, html, nothing, repeat, state, type TemplateResult } from "ortus-kit";
 import { t } from "./i18n.js";
 import type { TasksKey } from "./locales/en.js";
 
 type Column = "todo" | "doing" | "waiting" | "done";
 type View = "board" | "list" | "timeline" | "mine";
+type DueFilter = "" | "week" | "overdue";
+
+interface Label {
+  id: string;
+  name: string;
+  colour: string;
+}
 
 interface Task {
   id: string;
@@ -17,39 +27,72 @@ interface Task {
   assignee: string | null;
   dueAt: number | null;
   state: Column;
+  createdAt?: number;
+  doneAt?: number | null;
+  doneBy?: string | null;
   checked?: [number, number];
   checks?: { n: number; text: string; done: boolean }[];
+  labels?: Label[];
+  comments?: number;
+  lastCommenter?: string | null;
+  lastCommenterId?: string | null;
   people?: Record<string, { name: string; email: string }>;
   source?: string | null;
+}
+
+interface Comment {
+  id: string;
+  author: string;
+  authorName: string | null;
+  text: string;
+  createdAt: number;
 }
 
 interface Project {
   id: string;
   name: string;
   owner: string;
+  me: string;
   members: string[];
+  labels: Label[];
   tasks: Task[];
   people: Record<string, { name: string; email: string }>;
 }
 
-const COLUMNS: [Column, TasksKey, string][] = [
-  ["todo", "todo", "var(--ortus-text-3)"],
-  ["doing", "doing", "var(--ortus-accent)"],
-  ["waiting", "waiting", "var(--ortus-orange)"],
-  ["done", "done", "var(--ortus-teal)"],
+/** The board's columns; "waiting" is shown as Review (the server's state stays). */
+const COLUMNS: [Column, TasksKey][] = [
+  ["todo", "todo"],
+  ["doing", "doing"],
+  ["waiting", "waiting"],
+  ["done", "done"],
 ];
 
-const TONES = ["#6ee0d0", "#a5b4ff", "#f9b77a", "#d4f27a", "#ffa39a", "#eceef3"];
+/** Label colours: the server's palette, each drawn by a class. */
+const PALETTE: [string, TasksKey][] = [
+  ["teal", "colourTeal"],
+  ["orange", "colourOrange"],
+  ["blue", "colourBlue"],
+  ["lime", "colourLime"],
+  ["red", "colourRed"],
+  ["violet", "colourViolet"],
+];
 
-function tone(text: string): string {
+/** Done shows this many cards until "Show all". */
+const DONE_SHOWN = 3;
+
+function tone(text: string): number {
   let h = 0;
   for (const c of text) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return TONES[h % TONES.length]!;
+  return h % PALETTE.length;
 }
 
 function initials(name: string): string {
   const w = name.split(/[\s@.]+/).filter(Boolean);
   return ((w[0]?.[0] ?? "?") + (w.length > 1 ? (w[1]?.[0] ?? "") : "")).toUpperCase();
+}
+
+function firstName(name: string): string {
+  return name.split(/[\s@]+/).filter(Boolean)[0] ?? name;
 }
 
 function lang(): string {
@@ -60,6 +103,12 @@ function dayStart(ms: number): number {
   const d = new Date(ms);
   d.setHours(0, 0, 0, 0);
   return d.getTime();
+}
+
+/** A day near now as a weekday ("Tue"), further off as a date ("4 Dec"). */
+function dayWord(ms: number): string {
+  const days = Math.abs(Math.round((dayStart(ms) - dayStart(Date.now())) / 86_400_000));
+  return new Intl.DateTimeFormat(lang(), days < 7 ? { weekday: "short" } : { day: "numeric", month: "short" }).format(new Date(ms));
 }
 
 /** "Today", "Fri", "Overdue 1 day", a date further off; and how urgent it is. */
@@ -78,6 +127,17 @@ function toLocalInput(ms: number | null): string {
   return d.toISOString().slice(0, 16);
 }
 
+/** Monday 00:00 of this week, and the Monday after. */
+function thisWeek(): [number, number] {
+  const today = dayStart(Date.now());
+  const back = (new Date(today).getDay() + 6) % 7;
+  const start = new Date(today);
+  start.setDate(start.getDate() - back);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 7);
+  return [start.getTime(), end.getTime()];
+}
+
 @customElement("ortus-tasks-board")
 export class OrtusTasksBoard extends LitElement {
   static override styles = [
@@ -87,33 +147,59 @@ export class OrtusTasksBoard extends LitElement {
         display: block;
         min-block-size: var(--ortus-screen, 100vh);
         color: var(--ortus-text);
+        font-family: var(--ortus-font);
       }
-      header {
+      .page {
         display: flex;
+        flex-direction: column;
+        gap: 18px;
+        padding-block: 28px 40px;
+        padding-inline: 32px;
+        box-sizing: border-box;
+      }
+      .top {
+        display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 16px;
-        padding-block: 14px;
-        padding-inline: 24px;
-        border-block-end: 1px solid var(--ortus-line);
+        gap: 12px;
+      }
+      .top h1 {
+        margin: 0;
+        font-size: 30px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+        overflow-wrap: anywhere;
+      }
+      .top .open {
+        font-size: 14px;
+        color: var(--ortus-text-3);
+      }
+      .top .new {
+        margin-inline-start: auto;
+        block-size: 44px;
+      }
+      .bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px 16px;
       }
       .crumbs {
         display: flex;
         align-items: center;
-        gap: 12px;
-        font-size: 15px;
-        font-weight: 600;
-      }
-      .crumbs span {
+        gap: 10px;
+        font-size: 14px;
         color: var(--ortus-text-3);
-        font-weight: 400;
       }
       .crumbs select {
-        border: 0;
-        background: transparent;
+        block-size: 40px;
+        padding-inline-start: 10px;
+        border-radius: 10px;
+        border: 1px solid var(--ortus-line-input);
+        background-color: var(--ortus-field);
         color: var(--ortus-text);
         font: inherit;
         font-weight: 600;
-        cursor: pointer;
       }
       .tabs {
         display: flex;
@@ -136,83 +222,243 @@ export class OrtusTasksBoard extends LitElement {
         cursor: pointer;
       }
       .tabs button[aria-selected="true"] {
-        background: var(--ortus-surface-2);
+        background: var(--ortus-current);
         color: var(--ortus-text);
       }
-      .spacer {
-        flex: 1;
+      .tabs button:focus-visible {
+        outline: 2px solid var(--ortus-accent);
+      }
+      .filters {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-end;
+        gap: 10px;
+        margin: 0;
+        padding: 0;
+        border: 0;
+      }
+      .filters label {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin: 0;
+        font-size: 13px;
+        font-weight: 400;
+        color: var(--ortus-text-3);
+      }
+      .filters select,
+      .pick-colour {
+        block-size: 40px;
+        padding-inline-start: 10px;
+        border-radius: 10px;
+        border: 1px solid var(--ortus-line-input);
+        background-color: var(--ortus-field);
+        color: var(--ortus-text);
+        font: inherit;
+        font-size: 14px;
       }
       .columns {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
-        gap: 16px;
-        padding: 24px;
+        gap: 14px;
         align-items: start;
       }
       .column {
-        display: grid;
-        gap: 12px;
-        padding: 16px;
-        border-radius: 18px;
-        border: 1px solid var(--ortus-line);
-        background: var(--ortus-surface);
-      }
-      .column.over {
-        border-color: var(--ortus-accent);
-      }
-      .column h2 {
         display: flex;
-        align-items: center;
-        gap: 8px;
-        margin: 0;
-        padding-inline: 4px;
-        font-size: 15px;
-      }
-      .column h2 i {
-        inline-size: 8px;
-        block-size: 8px;
-        border-radius: 50%;
-      }
-      .column h2 small {
-        margin-inline-start: auto;
-        color: var(--ortus-text-3);
-        font-weight: 400;
-      }
-      .card {
-        display: grid;
-        gap: 12px;
-        padding: 16px;
+        flex-direction: column;
+        gap: 10px;
+        padding: 12px;
         border-radius: 14px;
         border: 1px solid var(--ortus-line);
-        background: var(--ortus-surface-2);
+        background: var(--ortus-field);
+        min-inline-size: 0;
+      }
+      .column h2 {
+        margin-block: 4px 2px;
+        margin-inline: 4px;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ortus-text-2);
+      }
+      .card {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 12px;
+        border-radius: 12px;
+        border: 1px solid var(--ortus-line);
+        background: var(--ortus-surface);
         color: inherit;
         font: inherit;
         text-align: start;
         cursor: pointer;
+        transition:
+          transform calc(120ms * var(--ortus-motion, 1)),
+          box-shadow calc(120ms * var(--ortus-motion, 1));
+      }
+      .card:hover {
+        border-color: var(--ortus-line-strong);
       }
       .card:focus-visible {
         outline: 2px solid var(--ortus-accent);
+        outline-offset: 2px;
       }
-      .card strong {
-        font-size: 15px;
-        font-weight: 600;
+      /* Being moved: raised, tilted, edged in the accent. */
+      .card.moving {
+        background: var(--ortus-current);
+        border-color: var(--ortus-accent);
+        transform: rotate(-2deg);
+        box-shadow: 0 18px 40px rgb(0 0 0 / 0.5);
+      }
+      .card .title {
+        font-size: 14px;
+        font-weight: 500;
+        overflow-wrap: anywhere;
+      }
+      .card.finished .title {
+        text-decoration: line-through;
+        text-decoration-color: var(--ortus-text-4);
+      }
+      .chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .chip {
+        padding-block: 2px;
+        padding-inline: 8px;
+        border-radius: 6px;
+        font-size: 13px;
+        line-height: 1.35;
+      }
+      /* Label colours: a light tint of a token on 12% of it (violet has
+         no token of its own). */
+      .c-teal {
+        color: color-mix(in srgb, var(--ortus-teal) 45%, white);
+        background: color-mix(in srgb, var(--ortus-teal) 12%, transparent);
+      }
+      .c-orange {
+        color: color-mix(in srgb, var(--ortus-orange) 45%, white);
+        background: color-mix(in srgb, var(--ortus-orange) 12%, transparent);
+      }
+      .c-blue {
+        color: var(--ortus-accent-text);
+        background: color-mix(in srgb, var(--ortus-accent) 14%, transparent);
+      }
+      .c-lime {
+        color: color-mix(in srgb, var(--ortus-lime) 55%, white);
+        background: color-mix(in srgb, var(--ortus-lime) 12%, transparent);
+      }
+      .c-red {
+        color: color-mix(in srgb, var(--ortus-red) 45%, white);
+        background: color-mix(in srgb, var(--ortus-red) 12%, transparent);
+      }
+      .c-violet {
+        color: #e3c8ff;
+        background: rgb(190 140 255 / 0.14);
       }
       .meta {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
-        gap: 10px;
+        gap: 8px;
         font-size: 13px;
         color: var(--ortus-text-3);
+      }
+      .meta .end {
+        display: flex;
+        gap: 8px;
+        margin-inline-start: auto;
       }
       .avatar {
         display: grid;
         place-items: center;
-        inline-size: 28px;
-        block-size: 28px;
+        flex: none;
+        inline-size: 24px;
+        block-size: 24px;
+        border-radius: 50%;
+        font-size: 10px;
+        font-weight: 600;
+      }
+      .t-0 {
+        background: #16302d;
+        color: #a6efe7;
+      }
+      .t-1 {
+        background: #3a2a1c;
+        color: #ffd2a8;
+      }
+      .t-2 {
+        background: #2b3352;
+        color: #dfe5ff;
+      }
+      .t-3 {
+        background: #27301a;
+        color: #e2f7b5;
+      }
+      .t-4 {
+        background: #3a1f1d;
+        color: #ffc2bb;
+      }
+      .t-5 {
+        background: #2d1f3a;
+        color: #e3c8ff;
+      }
+      .due {
+        padding-block: 1px;
+        padding-inline: 6px;
+        border-radius: 6px;
+        border: 1px solid var(--ortus-line-input);
+      }
+      .due.soon {
+        color: var(--ortus-orange);
+      }
+      .due.late {
+        border-color: color-mix(in srgb, var(--ortus-red) 35%, transparent);
+        color: var(--ortus-red);
+      }
+      .done-by {
+        font-size: 13px;
+        color: var(--ortus-lime);
+      }
+      .drop {
+        display: grid;
+        place-items: center;
+        min-block-size: 92px;
+        border-radius: 12px;
+        border: 2px dashed color-mix(in srgb, var(--ortus-accent) 40%, transparent);
+        background: color-mix(in srgb, var(--ortus-accent) 6%, transparent);
+        color: var(--ortus-text-3);
+        font-size: 13px;
+      }
+      .more {
+        align-self: flex-start;
+        block-size: 36px;
+        padding-inline: 10px;
+        border: 0;
         border-radius: 8px;
-        color: #0a0b10;
-        font-size: 11px;
-        font-weight: 700;
+        background: none;
+        color: var(--ortus-accent);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .more:focus-visible {
+        outline: 2px solid var(--ortus-accent);
+      }
+      .hint {
+        margin: 0;
+        font-size: 13px;
+        color: var(--ortus-text-3);
+      }
+      .sr {
+        position: absolute;
+        inline-size: 1px;
+        block-size: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
       }
       .soon {
         color: var(--ortus-orange);
@@ -220,12 +466,8 @@ export class OrtusTasksBoard extends LitElement {
       .late {
         color: var(--ortus-red);
       }
-      .count {
-        margin-inline-start: auto;
-      }
       table {
-        inline-size: calc(100% - 48px);
-        margin: 24px;
+        inline-size: 100%;
         border-collapse: collapse;
         font-size: 14px;
       }
@@ -240,7 +482,7 @@ export class OrtusTasksBoard extends LitElement {
         color: var(--ortus-text-3);
         font-weight: 500;
       }
-      td button.link {
+      button.link {
         border: 0;
         background: none;
         color: var(--ortus-text);
@@ -250,10 +492,12 @@ export class OrtusTasksBoard extends LitElement {
         padding: 0;
         text-align: start;
       }
+      button.link:focus-visible {
+        outline: 2px solid var(--ortus-accent);
+      }
       .timeline {
         display: grid;
         gap: 8px;
-        padding: 24px;
       }
       .days,
       .lane {
@@ -274,15 +518,15 @@ export class OrtusTasksBoard extends LitElement {
       .lane > button {
         justify-self: start;
       }
-      .bar {
+      .bar-line {
         block-size: 26px;
         border-radius: 8px;
         background: color-mix(in srgb, var(--ortus-accent) 70%, transparent);
       }
-      .bar.late {
+      .bar-line.late {
         background: color-mix(in srgb, var(--ortus-red) 70%, transparent);
       }
-      .bar.done {
+      .bar-line.done {
         background: color-mix(in srgb, var(--ortus-teal) 60%, transparent);
       }
       .empty {
@@ -326,6 +570,17 @@ export class OrtusTasksBoard extends LitElement {
         font-size: 13px;
         color: var(--ortus-text-2);
       }
+      fieldset.field {
+        display: grid;
+        gap: 10px;
+        margin: 0;
+        padding-block: 10px 14px;
+        padding-inline: 14px;
+        border-radius: 12px;
+        border: 1px solid var(--ortus-line);
+        font-size: 13px;
+        color: var(--ortus-text-2);
+      }
       .pair {
         display: grid;
         grid-template-columns: 1fr 1fr;
@@ -333,6 +588,33 @@ export class OrtusTasksBoard extends LitElement {
       }
       textarea {
         font: inherit;
+      }
+      textarea.input,
+      select.input {
+        box-sizing: border-box;
+        inline-size: 100%;
+        padding-block: 10px;
+        padding-inline: 12px;
+        border-radius: 10px;
+        border: 1px solid var(--ortus-line-input);
+        background-color: var(--ortus-field);
+        color: var(--ortus-text);
+        font-size: 15px;
+      }
+      select.input {
+        block-size: 44px;
+        padding-block: 0;
+      }
+      textarea.input:focus-visible,
+      select.input:focus-visible,
+      .filters select:focus-visible,
+      .crumbs select:focus-visible,
+      .pick-colour:focus-visible {
+        outline: 2px solid var(--ortus-accent);
+        outline-offset: 2px;
+      }
+      .new-label {
+        min-inline-size: 10em;
       }
       .checks {
         display: grid;
@@ -345,6 +627,7 @@ export class OrtusTasksBoard extends LitElement {
         display: flex;
         gap: 10px;
         align-items: center;
+        margin: 0;
         font-size: 14px;
       }
       .checks input[type="checkbox"] {
@@ -359,12 +642,58 @@ export class OrtusTasksBoard extends LitElement {
         text-decoration: line-through;
         color: var(--ortus-text-3);
       }
+      .label-pick {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .label-pick label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin: 0;
+        min-block-size: 32px;
+        cursor: pointer;
+      }
+      .thread {
+        display: grid;
+        gap: 12px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+      .thread li {
+        display: grid;
+        gap: 2px;
+      }
+      .thread .who {
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--ortus-text);
+      }
+      .thread time {
+        font-weight: 400;
+        color: var(--ortus-text-3);
+      }
+      .thread p {
+        margin: 0;
+        font-size: 14px;
+        color: var(--ortus-text);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .muted {
+        margin: 0;
+        color: var(--ortus-text-3);
+      }
       .row {
         display: flex;
+        flex-wrap: wrap;
         gap: 10px;
       }
       .row .grow {
         flex: 1;
+        min-inline-size: 0;
       }
       .error {
         margin: 0;
@@ -383,14 +712,13 @@ export class OrtusTasksBoard extends LitElement {
       /* A phone-sized screen: the toolbar wraps, the board's columns scroll
          sideways one at a time, tables and the timeline scroll in their box. */
       @media (max-width: 720px) {
-        header {
-          flex-wrap: wrap;
-          gap: 10px;
-          padding-block: 10px;
+        .page {
+          gap: 14px;
+          padding-block: 16px 28px;
           padding-inline: 12px;
         }
-        .spacer {
-          display: none;
+        .top h1 {
+          font-size: 24px;
         }
         .tabs {
           max-inline-size: 100%;
@@ -401,32 +729,48 @@ export class OrtusTasksBoard extends LitElement {
           min-block-size: 44px;
         }
         .button,
-        .crumbs select {
+        .crumbs select,
+        .filters select,
+        .pick-colour,
+        .more {
           block-size: 44px;
+        }
+        .crumbs {
+          max-inline-size: 100%;
+        }
+        .crumbs select {
+          max-inline-size: 70vw;
+        }
+        .filters {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          inline-size: 100%;
+        }
+        .filters select {
+          inline-size: 100%;
         }
         .columns {
           grid-template-columns: none;
           grid-auto-flow: column;
           grid-auto-columns: calc(100% - 40px);
           gap: 12px;
-          padding: 12px;
           overflow-x: auto;
           scroll-snap-type: inline mandatory;
-          scroll-padding-inline: 12px;
         }
         .column {
           scroll-snap-align: start;
         }
+        .card {
+          min-block-size: 44px;
+        }
         table {
           inline-size: max-content;
-          min-inline-size: calc(100% - 24px);
-          margin: 12px;
+          min-inline-size: 100%;
         }
         td button.link {
           min-block-size: 44px;
         }
         .timeline {
-          padding: 12px;
           overflow-x: auto;
         }
         .days,
@@ -436,6 +780,9 @@ export class OrtusTasksBoard extends LitElement {
         .lane > button {
           min-block-size: 44px;
           overflow-wrap: anywhere;
+        }
+        .label-pick label {
+          min-block-size: 44px;
         }
         .empty {
           margin: 24px;
@@ -464,10 +811,22 @@ export class OrtusTasksBoard extends LitElement {
   @state() private view: View = "board";
   @state() private editing: Task | null = null;
   @state() private creating = false;
-  @state() private over: Column | null = null;
   @state() private error = "";
   @state() private loaded = false;
-  private dragged: string | null = null;
+  // Filters (client side) and the Done column opened in full.
+  @state() private filterWho = "";
+  @state() private filterLabel = "";
+  @state() private filterDue: DueFilter = "";
+  @state() private doneOpen = false;
+  // A card on the move: by mouse (dragging) or by keyboard (lifted), and
+  // where it would land (the dashed placeholder).
+  @state() private dragging: string | null = null;
+  @state() private lifted: { id: string; from: Column; col: Column; index: number } | null = null;
+  @state() private target: { col: Column; before: string | null } | null = null;
+  @state() private announcement = "";
+  // The task dialog: the labels picked and the comments.
+  @state() private chosen: { name: string; colour: string }[] = [];
+  @state() private comments: Comment[] = [];
 
   override connectedCallback(): void {
     super.connectedCallback();
@@ -489,7 +848,7 @@ export class OrtusTasksBoard extends LitElement {
       if (task) {
         const one = await call<Task>("GET", `/tasks/tasks/${encodeURIComponent(task)}`);
         await this.openProject(one.project);
-        this.editing = one;
+        this.showTask(one);
       } else {
         const id = p.get("project") ?? r.projects[0]?.id;
         if (id) await this.openProject(id);
@@ -503,7 +862,13 @@ export class OrtusTasksBoard extends LitElement {
   }
 
   private async openProject(id: string): Promise<void> {
+    const changed = this.project?.id !== id;
     this.project = await call<Project>("GET", `/tasks/projects/${encodeURIComponent(id)}`);
+    if (changed) {
+      this.filterWho = "";
+      this.filterLabel = "";
+      this.doneOpen = false;
+    }
     const url = new URL(location.href);
     url.searchParams.set("project", id);
     url.searchParams.delete("task");
@@ -522,22 +887,40 @@ export class OrtusTasksBoard extends LitElement {
     if (this.view === "mine") await this.loadMine();
   }
 
-  private person(id: string | null): { name: string; email: string } | null {
+  private person(id: string | null | undefined): { name: string; email: string } | null {
     if (!id) return null;
     return this.project?.people[id] ?? this.editing?.people?.[id] ?? null;
   }
 
-  private async open(task: Task): Promise<void> {
-    this.error = "";
-    this.editing = await call<Task>("GET", `/tasks/tasks/${encodeURIComponent(task.id)}`);
+  private showTask(task: Task): void {
+    this.editing = task;
+    this.chosen = (task.labels ?? []).map((l) => ({ name: l.name, colour: l.colour }));
+    this.comments = [];
+    void this.loadComments(task.id);
   }
 
-  private async move(id: string, to: Column, before?: string): Promise<void> {
+  private async open(task: Task): Promise<void> {
+    this.error = "";
+    this.showTask(await call<Task>("GET", `/tasks/tasks/${encodeURIComponent(task.id)}`));
+  }
+
+  private async loadComments(id: string): Promise<void> {
+    try {
+      const r = await call<{ comments: Comment[] }>("GET", `/tasks/tasks/${encodeURIComponent(id)}/comments`);
+      if (this.editing?.id === id) this.comments = r.comments;
+    } catch (e) {
+      this.error = e instanceof ApiError ? e.message : String(e);
+    }
+  }
+
+  private async move(id: string, to: Column, before?: string): Promise<boolean> {
     try {
       await call("PATCH", `/tasks/tasks/${encodeURIComponent(id)}`, { state: to, before });
       await this.refresh();
+      return true;
     } catch (e) {
       this.error = e instanceof ApiError ? e.message : String(e);
+      return false;
     }
   }
 
@@ -568,12 +951,13 @@ export class OrtusTasksBoard extends LitElement {
     e.preventDefault();
     const form = e.target as HTMLFormElement;
     const f = this.fields(form);
+    const labels = this.chosen.map((l) => ({ name: l.name, colour: l.colour }));
     try {
       if (this.creating) {
         const checklist = ((form.elements.namedItem("checklist") as HTMLTextAreaElement | null)?.value ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
-        await call("POST", "/tasks/tasks", { ...f, project: this.project?.id, assignee: f.assignee || undefined, dueAt: f.dueAt ?? undefined, checklist });
+        await call("POST", "/tasks/tasks", { ...f, project: this.project?.id, assignee: f.assignee || undefined, dueAt: f.dueAt ?? undefined, checklist, labels });
       } else if (this.editing) {
-        const changes: Record<string, unknown> = { title: f.title, notes: f.notes, assignee: f.assignee, dueAt: f.dueAt };
+        const changes: Record<string, unknown> = { title: f.title, notes: f.notes, assignee: f.assignee, dueAt: f.dueAt, labels };
         if (f.state !== this.editing.state) changes.state = f.state;
         await call("PATCH", `/tasks/tasks/${encodeURIComponent(this.editing.id)}`, changes);
       }
@@ -599,6 +983,37 @@ export class OrtusTasksBoard extends LitElement {
     await this.refresh();
   }
 
+  private async postComment(): Promise<void> {
+    const input = this.renderRoot.querySelector<HTMLTextAreaElement>("textarea.new-comment");
+    const x = this.editing;
+    if (!x || !input?.value.trim()) return;
+    try {
+      const r = await call<{ comments: Comment[] }>("POST", `/tasks/tasks/${encodeURIComponent(x.id)}/comments`, { text: input.value });
+      input.value = "";
+      this.comments = r.comments;
+      await this.refresh();
+    } catch (err) {
+      this.error = err instanceof ApiError ? err.message : String(err);
+    }
+  }
+
+  /** Ticks a label on or off for the task in the dialog. */
+  private toggleLabel(name: string, colour: string, on: boolean): void {
+    const rest = this.chosen.filter((l) => l.name.toLowerCase() !== name.toLowerCase());
+    this.chosen = on ? [...rest, { name, colour }] : rest;
+  }
+
+  /** A label the project does not have yet, picked for the task (made on Save). */
+  private addLabel(): void {
+    const input = this.renderRoot.querySelector<HTMLInputElement>("input.new-label");
+    const colour = this.renderRoot.querySelector<HTMLSelectElement>("select.pick-colour")?.value ?? "teal";
+    const name = input?.value.trim() ?? "";
+    if (!input || !name) return;
+    const known = this.project?.labels.find((l) => l.name.toLowerCase() === name.toLowerCase());
+    this.toggleLabel(known?.name ?? name, known?.colour ?? colour, true);
+    input.value = "";
+  }
+
   private async deleteTask(): Promise<void> {
     if (!this.editing) return;
     await call("DELETE", `/tasks/tasks/${encodeURIComponent(this.editing.id)}`);
@@ -610,6 +1025,8 @@ export class OrtusTasksBoard extends LitElement {
     this.editing = null;
     this.creating = false;
     this.error = "";
+    this.chosen = [];
+    this.comments = [];
   }
 
   override updated(): void {
@@ -617,39 +1034,282 @@ export class OrtusTasksBoard extends LitElement {
     if (dialog && (this.editing || this.creating) && !dialog.open) dialog.showModal();
   }
 
+  // --- Filters ---
+
+  private passes(x: Task): boolean {
+    if (this.filterWho === "-" ? x.assignee : this.filterWho && x.assignee !== this.filterWho) return false;
+    if (this.filterLabel && !(x.labels ?? []).some((l) => l.id === this.filterLabel)) return false;
+    // Overdue as the card says it: due on a day before today, not done.
+    if (this.filterDue === "overdue" && !(x.dueAt && x.state !== "done" && dayStart(x.dueAt) < dayStart(Date.now()))) return false;
+    if (this.filterDue === "week") {
+      const [from, to] = thisWeek();
+      if (!x.dueAt || x.dueAt < from || x.dueAt >= to) return false;
+    }
+    return true;
+  }
+
+  private filtered(tasks: Task[]): Task[] {
+    return tasks.filter((x) => this.passes(x));
+  }
+
+  private filterBar(p: Project): TemplateResult {
+    const members = [...new Set([...p.members, ...p.tasks.map((x) => x.assignee).filter((a): a is string => !!a)])]
+      .map((id) => ({ id, name: p.people[id]?.name ?? "" }))
+      .filter((m) => m.name)
+      .sort((a, b) => a.name.localeCompare(b.name, lang()));
+    return html`<fieldset class="filters">
+      <legend class="sr">${t(this.localize, "filters")}</legend>
+      <label>${t(this.localize, "assigneeFilter")}
+        <select @change=${(e: Event) => (this.filterWho = (e.target as HTMLSelectElement).value)}>
+          <option value="" ?selected=${this.filterWho === ""}>${t(this.localize, "anyone")}</option>
+          ${members.map((m) => html`<option value=${m.id} ?selected=${this.filterWho === m.id}>${m.name}</option>`)}
+          <option value="-" ?selected=${this.filterWho === "-"}>${t(this.localize, "nobody")}</option>
+        </select>
+      </label>
+      <label>${t(this.localize, "labelFilter")}
+        <select @change=${(e: Event) => (this.filterLabel = (e.target as HTMLSelectElement).value)}>
+          <option value="" ?selected=${this.filterLabel === ""}>${t(this.localize, "allLabels")}</option>
+          ${p.labels.map((l) => html`<option value=${l.id} ?selected=${this.filterLabel === l.id}>${l.name}</option>`)}
+        </select>
+      </label>
+      <label>${t(this.localize, "due")}
+        <select @change=${(e: Event) => (this.filterDue = (e.target as HTMLSelectElement).value as DueFilter)}>
+          <option value="" ?selected=${this.filterDue === ""}>${t(this.localize, "anyTime")}</option>
+          <option value="week" ?selected=${this.filterDue === "week"}>${t(this.localize, "thisWeek")}</option>
+          <option value="overdue" ?selected=${this.filterDue === "overdue"}>${t(this.localize, "overdueFilter")}</option>
+        </select>
+      </label>
+    </fieldset>`;
+  }
+
+  // --- The board's columns, and cards on the move ---
+
+  /** A column's cards that pass the filters, and those it shows (Done folds). */
+  private columnCards(col: Column): { all: Task[]; shown: Task[] } {
+    const all = this.filtered(this.project?.tasks ?? []).filter((x) => x.state === col);
+    const folded = col === "done" && !this.doneOpen && all.length > DONE_SHOWN;
+    let shown = folded ? all.slice(0, DONE_SHOWN) : all;
+    // A card being carried by keyboard stays on screen.
+    const l = this.lifted;
+    if (folded && l && l.from === col && !shown.some((x) => x.id === l.id)) shown = all.filter((x, i) => i < DONE_SHOWN || x.id === l.id);
+    return { all, shown };
+  }
+
+  private columnName(col: Column): string {
+    return t(this.localize, COLUMNS.find(([c]) => c === col)![1]);
+  }
+
+  /** A card coming into Done from another column: without a place, the server puts it at the top. */
+  private entering(id: string, col: Column): boolean {
+    return col === "done" && this.project?.tasks.find((x) => x.id === id)?.state !== "done";
+  }
+
+  /** The last slot a carried card can take in a column (Done's end is not one for a card coming in). */
+  private room(id: string, col: Column): number {
+    const seen = this.columnCards(col).shown.filter((x) => x.id !== id).length;
+    return this.entering(id, col) ? Math.max(0, seen - 1) : seen;
+  }
+
+  /** Where a carried card would land: its column, the card it goes before. */
+  private landing(id: string, col: Column, index: number): { before: string | null; position: number; count: number } {
+    const { all, shown } = this.columnCards(col);
+    const others = all.filter((x) => x.id !== id);
+    const seen = shown.filter((x) => x.id !== id);
+    const at = Math.max(0, Math.min(index, this.room(id, col)));
+    const before = at < seen.length ? seen[at]!.id : (others[seen.length]?.id ?? null);
+    const position = before ? others.findIndex((x) => x.id === before) + 1 : others.length + 1;
+    return { before, position, count: others.length + 1 };
+  }
+
+  private say(text: string): void {
+    // The same words twice are still said: the region empties first.
+    this.announcement = "";
+    void this.updateComplete.then(() => (this.announcement = text));
+  }
+
+  private pickUp(task: Task): void {
+    const { shown } = this.columnCards(task.state);
+    const index = shown.findIndex((x) => x.id === task.id);
+    this.lifted = { id: task.id, from: task.state, col: task.state, index: Math.max(0, index) };
+    const where = this.landing(task.id, task.state, Math.max(0, index));
+    this.target = { col: task.state, before: where.before };
+    this.say(t(this.localize, "pickedUp", { title: task.title, column: this.columnName(task.state), position: where.position, count: where.count }));
+  }
+
+  private carry(columns: number, rows: number): void {
+    const l = this.lifted;
+    if (!l) return;
+    const order = COLUMNS.map(([c]) => c);
+    const col = order[Math.max(0, Math.min(order.length - 1, order.indexOf(l.col) + columns))]!;
+    const room = this.room(l.id, col);
+    // Into Done: its top, where the newest finished go.
+    const across = this.entering(l.id, col) ? 0 : Math.min(l.index, room);
+    const index = Math.max(0, Math.min(room, col === l.col ? l.index + rows : across));
+    if (col === l.col && index === l.index) return;
+    this.lifted = { ...l, col, index };
+    const where = this.landing(l.id, col, index);
+    this.target = { col, before: where.before };
+    this.say(t(this.localize, "movedTo", { column: this.columnName(col), position: where.position, count: where.count }));
+    void this.updateComplete.then(() => this.refocus(l.id));
+  }
+
+  /** Focus back on a card (after a re-render moved or remade it). */
+  private refocus(id: string): void {
+    const card = this.renderRoot.querySelector<HTMLElement>(`.card[data-id="${CSS.escape(id)}"]`);
+    if (card && this.shadowRoot?.activeElement !== card) card.focus();
+  }
+
+  private async putDown(): Promise<void> {
+    const l = this.lifted;
+    const task = this.project?.tasks.find((x) => x.id === l?.id);
+    if (!l || !task) return;
+    const where = this.landing(l.id, l.col, l.index);
+    this.lifted = null;
+    this.target = null;
+    // Where it was: no call.
+    const { all } = this.columnCards(l.from);
+    const next = all[all.findIndex((x) => x.id === l.id) + 1]?.id ?? null;
+    const moved = l.col === l.from && where.before === next ? true : await this.move(l.id, l.col, where.before ?? undefined);
+    // A failed move says why (the error is an alert).
+    if (moved) this.say(t(this.localize, "dropped", { title: task.title, column: this.columnName(l.col), position: where.position, count: where.count }));
+    await this.updateComplete;
+    // Landed under Done's fold: open it, so focus stays on the card.
+    if (!this.renderRoot.querySelector(`.card[data-id="${CSS.escape(l.id)}"]`) && l.col === "done") {
+      this.doneOpen = true;
+      await this.updateComplete;
+    }
+    this.refocus(l.id);
+  }
+
+  private putBack(announce: boolean): void {
+    const l = this.lifted;
+    if (!l) return;
+    const task = this.project?.tasks.find((x) => x.id === l.id);
+    this.lifted = null;
+    this.target = null;
+    if (announce && task) this.say(t(this.localize, "moveCancelled", { title: task.title, column: this.columnName(l.from) }));
+  }
+
+  private cardKey(e: KeyboardEvent, task: Task): void {
+    const l = this.lifted;
+    if (e.key === " " || (l && e.key === "Enter")) {
+      e.preventDefault();
+      if (!l) this.pickUp(task);
+      else if (l.id === task.id) void this.putDown();
+      return;
+    }
+    if (!l || l.id !== task.id) return;
+    // Left and right follow the page's direction (mirrored in Arabic).
+    const rtl = getComputedStyle(this).direction === "rtl";
+    const steps: Record<string, [number, number]> = {
+      ArrowLeft: [rtl ? 1 : -1, 0],
+      ArrowRight: [rtl ? -1 : 1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    };
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      this.putBack(true);
+    } else if (steps[e.key]) {
+      e.preventDefault();
+      const [columns, rows] = steps[e.key]!;
+      this.carry(columns, rows);
+    }
+  }
+
   private avatar(id: string | null): TemplateResult | typeof nothing {
     const p = this.person(id);
     if (!p) return nothing;
-    return html`<span class="avatar" title=${p.name} .style=${`background: ${tone(p.name)}`}>${initials(p.name)}</span>`;
+    return html`<span class="avatar t-${tone(p.name)}" role="img" aria-label=${p.name}>${initials(p.name)}</span>`;
+  }
+
+  private chip(l: { name: string; colour: string }): TemplateResult {
+    return html`<span class="chip c-${PALETTE.some(([c]) => c === l.colour) ? l.colour : "blue"}">${l.name}</span>`;
+  }
+
+  private talk(task: Task): string {
+    const n = task.comments ?? 0;
+    if (!n) return "";
+    if (task.lastCommenterId && task.lastCommenterId !== this.project?.me && task.lastCommenter) return t(this.localize, "commented", { name: firstName(task.lastCommenter) });
+    return t(this.localize, "commentCount", { count: n });
   }
 
   private card(task: Task): TemplateResult {
-    const due = task.dueAt ? dueText(this.localize, task.dueAt, task.state === "done") : null;
+    const finished = task.state === "done";
+    const due = task.dueAt && !finished ? dueText(this.localize, task.dueAt, false) : null;
+    const dueLabel = due?.kind === "late" ? t(this.localize, "overdueOn", { day: dayWord(task.dueAt!) }) : due?.text;
     const [done, all] = task.checked ?? [0, 0];
+    const talk = this.talk(task);
+    const by = this.person(task.doneBy);
+    const labels = task.labels ?? [];
+    const moving = this.lifted?.id === task.id || this.dragging === task.id;
     return html`<button
-      class="card"
+      class="card ${finished ? "finished" : ""} ${moving ? "moving" : ""}"
+      data-id=${task.id}
       draggable="true"
+      aria-describedby="keyboard-hint"
+      @keydown=${(e: KeyboardEvent) => this.cardKey(e, task)}
+      @keyup=${(e: KeyboardEvent) => e.key === " " && e.preventDefault()}
+      @blur=${() =>
+        // Focus gone elsewhere (not a re-render that gives it back): put it back.
+        setTimeout(() => {
+          if (this.lifted?.id === task.id && (this.shadowRoot?.activeElement as HTMLElement | null)?.dataset.id !== task.id) this.putBack(true);
+        }, 0)}
       @dragstart=${(e: DragEvent) => {
-        this.dragged = task.id;
+        this.putBack(false);
+        this.dragging = task.id;
         e.dataTransfer?.setData("text/plain", task.id);
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
       }}
-      @dragover=${(e: DragEvent) => e.preventDefault()}
-      @drop=${(e: DragEvent) => {
+      @dragend=${() => {
+        this.dragging = null;
+        this.target = null;
+      }}
+      @dragover=${(e: DragEvent) => {
         e.preventDefault();
         e.stopPropagation();
-        this.over = null;
-        const id = this.dragged;
-        this.dragged = null;
-        if (id && id !== task.id) void this.move(id, task.state, task.id);
+        if (this.dragging && this.dragging !== task.id && (this.target?.col !== task.state || this.target.before !== task.id)) this.target = { col: task.state, before: task.id };
       }}
-      @click=${() => this.open(task)}
+      @drop=${(e: DragEvent) => this.dropped(e, task.state)}
+      @click=${() => {
+        if (this.lifted) return;
+        void this.open(task);
+      }}
     >
-      <strong>${task.title}</strong>
-      <span class="meta">
-        ${this.avatar(task.assignee)} ${due ? html`<span class=${due.kind}>${due.text}</span>` : nothing}
-        ${all ? html`<span class="count">${t(this.localize, "checkedOf", { done, all })}</span>` : nothing}
-      </span>
+      <span class="title">${task.title}</span>
+      ${labels.length ? html`<span class="chips">${labels.map((l) => this.chip(l))}</span>` : nothing}
+      ${finished
+        ? html`<span class="meta">
+            <span class="done-by">${task.doneAt ? (by ? t(this.localize, "doneBy", { day: dayWord(task.doneAt), name: firstName(by.name) }) : t(this.localize, "doneOn", { day: dayWord(task.doneAt) })) : t(this.localize, "done")}</span>
+            ${all || talk
+              ? html`<span class="end">
+                  ${all ? html`<span>${t(this.localize, "checkedOf", { done, all })}</span>` : nothing}
+                  ${talk ? html`<span>${talk}</span>` : nothing}
+                </span>`
+              : nothing}
+          </span>`
+        : html`<span class="meta">
+            ${this.avatar(task.assignee)} ${due ? html`<span class="due ${due.kind}">${dueLabel}</span>` : nothing}
+            ${all || talk
+              ? html`<span class="end">
+                  ${all ? html`<span>${t(this.localize, "checkedOf", { done, all })}</span>` : nothing}
+                  ${talk ? html`<span>${talk}</span>` : nothing}
+                </span>`
+              : nothing}
+          </span>`}
     </button>`;
+  }
+
+  /** A mouse drop: where the placeholder is (or the column's end). */
+  private dropped(e: DragEvent, col: Column): void {
+    e.preventDefault();
+    e.stopPropagation();
+    const id = this.dragging;
+    const where = this.target?.col === col ? this.target : { col, before: null };
+    this.dragging = null;
+    this.target = null;
+    if (id && id !== where.before) void this.move(id, col, where.before ?? undefined);
   }
 
   /** Up and down in its column without dragging (WCAG 2.5.7). */
@@ -671,28 +1331,39 @@ export class OrtusTasksBoard extends LitElement {
     </div>`;
   }
 
-  private board(p: Project): TemplateResult {
+  private board(): TemplateResult {
+    const placeholder = html`<div class="drop" aria-hidden="true" @dragover=${(e: DragEvent) => e.preventDefault()} @drop=${(e: DragEvent) => this.dropped(e, this.target!.col)}>${t(this.localize, "dropHere")}</div>`;
     return html`<div class="columns">
-      ${COLUMNS.map(([col, key, color]) => {
-        const cards = p.tasks.filter((x) => x.state === col);
+      ${COLUMNS.map(([col, key]) => {
+        const { all, shown } = this.columnCards(col);
+        const here = this.target?.col === col ? this.target : null;
+        const carried = this.lifted?.id ?? this.dragging;
+        // Coming into Done without a place: its top.
+        const top = here && !here.before && carried && this.entering(carried, col);
+        const at = here?.before ? shown.findIndex((x) => x.id === here.before) : top ? 0 : -1;
+        const items: (Task | null)[] = [...shown];
+        if (here) items.splice(at < 0 ? items.length : at, 0, null);
         return html`<section
-          class="column ${this.over === col ? "over" : ""}"
-          aria-label=${t(this.localize, key)}
+          class="column"
+          aria-labelledby="col-${col}"
           @dragover=${(e: DragEvent) => {
             e.preventDefault();
-            this.over = col;
+            // Over the column itself (not a card): its end.
+            if (this.dragging && (this.target?.col !== col || (e.target === e.currentTarget && this.target.before !== null))) this.target = { col, before: null };
           }}
-          @dragleave=${() => (this.over = null)}
-          @drop=${(e: DragEvent) => {
-            e.preventDefault();
-            this.over = null;
-            const id = this.dragged;
-            this.dragged = null;
-            if (id) void this.move(id, col);
-          }}
+          @drop=${(e: DragEvent) => this.dropped(e, col)}
         >
-          <h2><i .style=${`background: ${color}`}></i>${t(this.localize, key)}<small>${cards.length}</small></h2>
-          ${cards.map((c) => this.card(c))}
+          <h2 id="col-${col}">${t(this.localize, key)} · ${all.length}</h2>
+          ${repeat(
+            items,
+            (x) => x?.id ?? "drop-here",
+            (x) => (x ? this.card(x) : placeholder),
+          )}
+          ${col === "done" && all.length > DONE_SHOWN
+            ? html`<button class="more" type="button" aria-expanded=${this.doneOpen ? "true" : "false"} @click=${() => (this.doneOpen = !this.doneOpen)}>
+                ${this.doneOpen ? t(this.localize, "showFewer") : t(this.localize, "showAll", { count: all.length })}
+              </button>`
+            : nothing}
         </section>`;
       })}
     </div>`;
@@ -725,25 +1396,68 @@ export class OrtusTasksBoard extends LitElement {
     </table></div>`;
   }
 
-  private timeline(p: Project): TemplateResult {
+  private timeline(tasks: Task[]): TemplateResult {
     const start = dayStart(Date.now()) - 2 * 86_400_000;
     const days = Array.from({ length: 14 }, (_, i) => start + i * 86_400_000);
     const fmt = new Intl.DateTimeFormat(lang(), { weekday: "narrow", day: "numeric" });
-    const dated = p.tasks.filter((x) => x.dueAt).sort((a, b) => a.dueAt! - b.dueAt!);
+    const dated = tasks.filter((x) => x.dueAt).sort((a, b) => a.dueAt! - b.dueAt!);
     return html`<div class="timeline" role="table" aria-label=${t(this.localize, "timeline")}>
       <div class="days" role="row"><span></span>${days.map((d) => html`<span class=${d === dayStart(Date.now()) ? "now" : ""}>${fmt.format(new Date(d))}</span>`)}</div>
       ${dated.map((x) => {
-        const created = Math.max(start, dayStart((x as Task & { createdAt?: number }).createdAt ?? Date.now()));
+        const created = Math.max(start, dayStart(x.createdAt ?? Date.now()));
         const from = Math.max(0, Math.round((created - start) / 86_400_000));
         const to = Math.min(13, Math.max(from, Math.round((dayStart(x.dueAt!) - start) / 86_400_000)));
         const late = x.state !== "done" && x.dueAt! < Date.now();
         return html`<div class="lane" role="row">
           <button class="link" @click=${() => this.open(x)}>${x.title}</button>
-          <span class="bar ${x.state === "done" ? "done" : late ? "late" : ""}" .style=${`grid-column: ${from + 2} / ${to + 3}`} title=${x.title}></span>
+          <span class="bar-line ${x.state === "done" ? "done" : late ? "late" : ""}" .style=${`grid-column: ${from + 2} / ${to + 3}`} title=${x.title}></span>
         </div>`;
       })}
       ${dated.length ? nothing : html`<p>${t(this.localize, "noDueTimes")}</p>`}
     </div>`;
+  }
+
+  private labelsField(): TemplateResult {
+    const known = this.project?.labels ?? [];
+    const extra = this.chosen.filter((c) => !known.some((l) => l.name.toLowerCase() === c.name.toLowerCase()));
+    const all = [...known.map((l) => ({ name: l.name, colour: l.colour })), ...extra];
+    const on = (name: string) => this.chosen.some((c) => c.name.toLowerCase() === name.toLowerCase());
+    return html`<fieldset class="field">
+      <legend>${t(this.localize, "labels")}</legend>
+      ${all.length
+        ? html`<div class="label-pick">
+            ${all.map((l) => html`<label><input type="checkbox" .checked=${on(l.name)} @change=${(e: Event) => this.toggleLabel(l.name, l.colour, (e.target as HTMLInputElement).checked)} />${this.chip(l)}</label>`)}
+          </div>`
+        : nothing}
+      <div class="row">
+        <input class="input new-label grow" maxlength="40" aria-label=${t(this.localize, "newLabel")} placeholder=${t(this.localize, "newLabel")} @keydown=${(e: KeyboardEvent) => e.key === "Enter" && (e.preventDefault(), this.addLabel())} />
+        <select class="pick-colour" aria-label=${t(this.localize, "labelColour")}>
+          ${PALETTE.map(([c, key], i) => html`<option value=${c} ?selected=${i === known.length % PALETTE.length}>${t(this.localize, key)}</option>`)}
+        </select>
+        <button type="button" class="button" @click=${() => this.addLabel()}>${t(this.localize, "addLabel")}</button>
+      </div>
+    </fieldset>`;
+  }
+
+  private commentsField(): TemplateResult {
+    const fmt = new Intl.DateTimeFormat(lang(), { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+    return html`<fieldset class="field comments">
+      <legend>${t(this.localize, "comments")}</legend>
+      ${this.comments.length
+        ? html`<ol class="thread">
+            ${this.comments.map(
+              (c) => html`<li>
+                <span class="who">${c.authorName ?? ""} <time datetime=${new Date(c.createdAt).toISOString()}>${fmt.format(new Date(c.createdAt))}</time></span>
+                <p>${c.text}</p>
+              </li>`,
+            )}
+          </ol>`
+        : html`<p class="muted">${t(this.localize, "noComments")}</p>`}
+      <div class="row">
+        <textarea class="input new-comment grow" rows="2" aria-label=${t(this.localize, "writeComment")} placeholder=${t(this.localize, "writeComment")}></textarea>
+        <button type="button" class="button" @click=${() => this.postComment()}>${t(this.localize, "postComment")}</button>
+      </div>
+    </fieldset>`;
   }
 
   private dialog(): TemplateResult | typeof nothing {
@@ -765,6 +1479,7 @@ export class OrtusTasksBoard extends LitElement {
           </select>
         </label>
         ${x ? this.order(x) : nothing}
+        ${this.labelsField()}
         ${x
           ? html`<fieldset class="field">
               <legend>${t(this.localize, "checklist")}</legend>
@@ -774,6 +1489,7 @@ export class OrtusTasksBoard extends LitElement {
               <div class="row"><input class="input new-check grow" aria-label=${t(this.localize, "newItem")} placeholder=${t(this.localize, "newItem")} @keydown=${(e: KeyboardEvent) => e.key === "Enter" && this.addCheck(e)} /><button type="button" class="button" @click=${this.addCheck}>${t(this.localize, "add")}</button></div>
             </fieldset>`
           : html`<label class="field">${t(this.localize, "checklistLines")}<textarea class="input" name="checklist" rows="3"></textarea></label>`}
+        ${x ? this.commentsField() : nothing}
         ${x?.source ? html`<p class="from"><a href=${x.source}>${t(this.localize, "whereFrom")}</a></p>` : nothing}
         ${this.error ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
         <div class="row">
@@ -811,26 +1527,37 @@ export class OrtusTasksBoard extends LitElement {
         </div>
         ${projectDialog}`;
     }
-    return html`<header>
-        <nav class="crumbs" aria-label=${t(this.localize, "where")}>
-          ${t(this.localize, "tasks")} <span>/</span>
-          <select aria-label=${t(this.localize, "project")} @change=${async (e: Event) => {
-            const v = (e.target as HTMLSelectElement).value;
-            if (v === "") this.renderRoot.querySelector<HTMLDialogElement>("dialog.project")?.showModal();
-            else await this.openProject(v);
-          }}>
-            ${this.projects.map((x) => html`<option value=${x.id} ?selected=${x.id === p?.id}>${x.name}</option>`)}
-            <option value="">${t(this.localize, "newProjectOption")}</option>
-          </select>
-        </nav>
-        <div class="tabs" role="tablist">
-          ${tabs.map(([v, label]) => html`<button role="tab" aria-selected=${this.view === v ? "true" : "false"} @click=${async () => ((this.view = v), v === "mine" ? await this.loadMine() : undefined)}>${label}</button>`)}
+    const mine = this.view === "mine";
+    const open = mine ? this.openCount : (p?.tasks.filter((x) => x.state !== "done").length ?? 0);
+    const tasks = p ? this.filtered(p.tasks) : [];
+    return html`<div class="page">
+        <div class="top">
+          <h1>${mine ? t(this.localize, "todayOpenTasks") : (p?.name ?? t(this.localize, "tasks"))}</h1>
+          <span class="open">${t(this.localize, "tasksOpen", { count: open })}</span>
+          ${p ? html`<button class="button primary new" @click=${() => ((this.creating = true), (this.editing = null), (this.chosen = []))}>${t(this.localize, "newTask")}</button>` : nothing}
         </div>
-        <span class="spacer"></span>
-        ${p ? html`<button class="button primary" @click=${() => ((this.creating = true), (this.editing = null))}>${t(this.localize, "newTask")}</button>` : nothing}
-      </header>
-      ${this.error && !this.editing && !this.creating ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
-      ${this.view === "mine" ? this.list(this.mine, true) : p ? (this.view === "board" ? this.board(p) : this.view === "list" ? this.list(p.tasks) : this.timeline(p)) : nothing}
+        <div class="bar">
+          <nav class="crumbs" aria-label=${t(this.localize, "where")}>
+            ${t(this.localize, "tasks")} <span aria-hidden="true">/</span>
+            <select aria-label=${t(this.localize, "project")} @change=${async (e: Event) => {
+              const v = (e.target as HTMLSelectElement).value;
+              if (v === "") this.renderRoot.querySelector<HTMLDialogElement>("dialog.project")?.showModal();
+              else await this.openProject(v);
+            }}>
+              ${this.projects.map((x) => html`<option value=${x.id} ?selected=${x.id === p?.id}>${x.name}</option>`)}
+              <option value="">${t(this.localize, "newProjectOption")}</option>
+            </select>
+          </nav>
+          <div class="tabs" role="tablist">
+            ${tabs.map(([v, label]) => html`<button role="tab" aria-selected=${this.view === v ? "true" : "false"} @click=${async () => ((this.view = v), this.putBack(false), v === "mine" ? await this.loadMine() : undefined)}>${label}</button>`)}
+          </div>
+        </div>
+        ${p && !mine ? this.filterBar(p) : nothing}
+        ${this.error && !this.editing && !this.creating ? html`<p class="error" role="alert">${this.error}</p>` : nothing}
+        ${mine ? this.list(this.mine, true) : p ? (this.view === "board" ? this.board() : this.view === "list" ? this.list(tasks) : this.timeline(tasks)) : nothing}
+        ${p && this.view === "board" ? html`<p class="hint" id="keyboard-hint">${t(this.localize, "keyboardHint")}</p>` : nothing}
+        <p class="sr" role="status" aria-live="polite">${this.announcement}</p>
+      </div>
       ${this.dialog()} ${projectDialog}`;
   }
 }

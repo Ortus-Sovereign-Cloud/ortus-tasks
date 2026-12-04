@@ -1,5 +1,6 @@
 //! The tasks API: projects and their members, tasks on a project's board
-//! (moved between columns and within one), one's own tasks, checklists.
+//! (moved between columns and within one), one's own tasks, checklists,
+//! the project's labels on its tasks and comments on a task.
 //! Only a project's members see it; whoever is given a task becomes one.
 
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::index;
-use crate::store::{self, now, value_opt_int, value_opt_text, Task, STATES};
+use crate::store::{self, now, value_opt_int, value_opt_text, LabelIn, Task, STATES};
 
 pub(crate) async fn signed(request: &Request, instance: &Arc<Instance>) -> Result<User, ApiError> {
     Ok(ortus_core::auth::current(request, instance)
@@ -91,6 +92,95 @@ fn valid_state(state: &str) -> Result<(), ApiError> {
     }
 }
 
+/// A label as the client sends it: its name, or {name, colour}.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LabelInput {
+    Name(String),
+    Full {
+        name: String,
+        colour: Option<String>,
+    },
+}
+
+/// Labels asked for on a task, checked: named, in the palette, not too many.
+fn label_inputs(input: &[LabelInput]) -> Result<Vec<LabelIn>, ApiError> {
+    let mut out: Vec<LabelIn> = Vec::new();
+    for l in input {
+        let (name, colour) = match l {
+            LabelInput::Name(n) => (n, None),
+            LabelInput::Full { name, colour } => (name, colour.clone()),
+        };
+        let name = clean(name, 40).replace('\n', " ");
+        if name.is_empty() {
+            return Err(ApiError::bad_request("Give the label a name."));
+        }
+        if colour
+            .as_deref()
+            .is_some_and(|c| !store::PALETTE.contains(&c))
+        {
+            return Err(ApiError::bad_request(
+                "A label is teal, orange, blue, lime, red or violet.",
+            ));
+        }
+        if !out
+            .iter()
+            .any(|o| o.name.to_lowercase() == name.to_lowercase())
+        {
+            out.push(LabelIn { name, colour });
+        }
+    }
+    if out.len() > store::MAX_TASK_LABELS {
+        return Err(ApiError::bad_request("Too many labels on one task."));
+    }
+    Ok(out)
+}
+
+/// The project has room for the labels these names would make.
+async fn label_room(
+    instance: &Instance,
+    project: &str,
+    labels: &[LabelIn],
+) -> Result<(), ApiError> {
+    let names: Vec<&str> = labels.iter().map(|l| l.name.as_str()).collect();
+    let (have, new) = store::label_room(instance.store.as_ref(), project, &names).await?;
+    if new > 0 && have + new > store::MAX_LABELS {
+        return Err(ApiError::bad_request(
+            "The project has as many labels as it can hold.",
+        ));
+    }
+    Ok(())
+}
+
+/// A task's labels, comment count, last commenter (and their name) on its JSON.
+fn decorate(
+    v: &mut Value,
+    labels: &[store::Label],
+    on: Option<&Vec<String>>,
+    stats: Option<&store::CommentStats>,
+    people: &Value,
+) {
+    v["labels"] = on
+        .map(|ids| {
+            labels
+                .iter()
+                .filter(|l| ids.contains(&l.id))
+                .map(store::Label::json)
+                .collect()
+        })
+        .unwrap_or_else(|| json!([]));
+    let stats = stats.cloned().unwrap_or_default();
+    v["comments"] = json!(stats.count);
+    v["lastCommentAt"] = json!((stats.count > 0).then_some(stats.last_at));
+    v["lastCommenterId"] = json!(stats.last_by);
+    v["lastCommenter"] = stats
+        .last_by
+        .as_deref()
+        .and_then(|id| people[id]["name"].as_str())
+        .map(|n| json!(n))
+        .unwrap_or(Value::Null);
+}
+
 // --- Projects ---
 
 async fn list_projects(request: &Request, instance: &Arc<Instance>) -> Result<Response, ApiError> {
@@ -142,17 +232,29 @@ async fn get_project(
     let tasks = store::tasks_in(s, &p.id).await?;
     let counts = store::check_counts(s, &p.id).await?;
     let members = store::members(s, &p.id).await?;
+    let labels = store::labels(s, &p.id).await?;
+    let on = store::task_labels(s, &p.id, None).await?;
+    let stats = store::comment_stats(s, &p.id, None).await?;
     let mut ids: Vec<String> = members.clone();
     ids.extend(tasks.iter().filter_map(|t| t.assignee.clone()));
+    ids.extend(tasks.iter().filter_map(|t| t.done_by.clone()));
+    ids.extend(stats.values().filter_map(|c| c.last_by.clone()));
+    let people = people(instance, ids).await;
     let list: Vec<Value> = tasks
         .iter()
-        .map(|t| store::task_json(t, None, counts.get(&t.id).copied()))
+        .map(|t| {
+            let mut v = store::task_json(t, None, counts.get(&t.id).copied());
+            decorate(&mut v, &labels, on.get(&t.id), stats.get(&t.id), &people);
+            v
+        })
         .collect();
     Ok(ok(&json!({
         "id": p.id, "name": p.name, "owner": p.owner,
+        "me": me.id,
         "members": members,
+        "labels": labels.iter().map(store::Label::json).collect::<Vec<_>>(),
         "tasks": list,
-        "people": people(instance, ids).await,
+        "people": people,
     })))
 }
 
@@ -251,6 +353,9 @@ struct NewTask {
     checklist: Vec<String>,
     /// Where it came from (a chat message's address, a document).
     source: Option<String>,
+    /// Its labels: names (a new name makes a label) or {name, colour}.
+    #[serde(default)]
+    labels: Vec<LabelInput>,
 }
 
 /// Makes a task (the API and the Tasks service): its row, its checklist,
@@ -267,14 +372,16 @@ pub(crate) async fn insert_task(
     state: &str,
     source: Option<&str>,
     checklist: &[String],
+    labels: &[LabelIn],
 ) -> Result<String, ApiError> {
     let s = instance.store.as_ref();
     let id = store::new_id("t");
     let at = now();
     let mut tx = s.begin().await?;
-    let position = store::next_position(tx.as_mut(), project, state).await?;
+    let position = store::arrival_position(tx.as_mut(), project, state).await?;
+    let done = state == "done";
     tx.execute(
-        &format!("INSERT INTO tasks_items ({}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12)", store::TASK_COLUMNS),
+        &format!("INSERT INTO tasks_items ({}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, $12, $13)", store::TASK_COLUMNS),
         &[
             id.as_str().into(),
             project.into(),
@@ -286,11 +393,15 @@ pub(crate) async fn insert_task(
             position.into(),
             me.id.as_str().into(),
             at.into(),
-            value_opt_int((state == "done").then_some(at)),
+            value_opt_int(done.then_some(at)),
             value_opt_text(source),
+            value_opt_text(done.then_some(me.id.as_str())),
         ],
     )
     .await?;
+    if !labels.is_empty() {
+        store::set_labels(tx.as_mut(), project, &id, labels).await?;
+    }
     if let Some(a) = assignee {
         store::add_member(tx.as_mut(), project, a).await?;
     }
@@ -362,6 +473,8 @@ async fn create_task(request: &Request, instance: &Arc<Instance>) -> Result<Resp
         .as_deref()
         .map(|x| clean(x, 500))
         .filter(|x| crate::api::local_path(x));
+    let labels = label_inputs(&input.labels)?;
+    label_room(instance, &p.id, &labels).await?;
     let id = insert_task(
         instance,
         &me,
@@ -373,6 +486,7 @@ async fn create_task(request: &Request, instance: &Arc<Instance>) -> Result<Resp
         &state,
         source.as_deref(),
         &input.checklist,
+        &labels,
     )
     .await?;
     get_task_of(instance, &id).await
@@ -384,12 +498,22 @@ async fn get_task_of(instance: &Instance, id: &str) -> Result<Response, ApiError
         .await?
         .ok_or_else(|| ApiError::not_found("There is no such task."))?;
     let checks = store::checks(s, id).await?;
+    let labels = store::labels(s, &t.project).await?;
+    let on = store::task_labels(s, &t.project, Some(id)).await?;
+    let stats = store::comment_stats(s, &t.project, Some(id)).await?;
     let mut v = store::task_json(&t, Some(&checks), None);
-    v["people"] = people(
+    let people = people(
         instance,
-        t.assignee.iter().cloned().chain([t.created_by.clone()]),
+        t.assignee
+            .iter()
+            .cloned()
+            .chain([t.created_by.clone()])
+            .chain(t.done_by.clone())
+            .chain(stats.get(id).and_then(|c| c.last_by.clone())),
     )
     .await;
+    decorate(&mut v, &labels, on.get(id), stats.get(id), &people);
+    v["people"] = people;
     Ok(ok(&v))
 }
 
@@ -414,8 +538,11 @@ struct TaskChange {
     #[serde(default, deserialize_with = "some_or_null")]
     due_at: Option<Option<i64>>,
     state: Option<String>,
-    /// Placed before this task in the column (absent: at the end).
+    /// Placed before this task in the column (absent: at the end; coming
+    /// into Done, at its top).
     before: Option<String>,
+    /// Its labels in place of the ones it had (absent: unchanged; [] none).
+    labels: Option<Vec<LabelInput>>,
 }
 
 fn some_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<i64>>, D::Error> {
@@ -439,7 +566,18 @@ async fn change_task(
     if let Some(st) = &input.state {
         valid_state(st)?;
     }
+    let labels = match &input.labels {
+        Some(l) => {
+            let l = label_inputs(l)?;
+            label_room(instance, &t.project, &l).await?;
+            Some(l)
+        }
+        None => None,
+    };
     let mut tx = s.begin().await?;
+    if let Some(l) = &labels {
+        store::set_labels(tx.as_mut(), &t.project, &t.id, l).await?;
+    }
     let mut set: Vec<(&str, ortus_core::storage::Value)> = Vec::new();
     if let Some(title) = input.title.as_deref().map(|x| clean(x, 300)) {
         if title.is_empty() {
@@ -514,14 +652,20 @@ async fn change_task(
                     (o + prev) / 2
                 }
             }
+            // Into Done: its top (the newest first); within a column: its end.
+            None if t.state != state => {
+                store::arrival_position(tx.as_mut(), &t.project, &state).await?
+            }
             None => store::next_position(tx.as_mut(), &t.project, &state).await?,
         };
         set.push(("position", place.into()));
         set.push(("state", state.as_str().into()));
         if state == "done" && t.state != "done" {
             set.push(("done_at", now().into()));
+            set.push(("done_by", me.id.as_str().into()));
         } else if state != "done" {
             set.push(("done_at", ortus_core::storage::Value::Null));
+            set.push(("done_by", ortus_core::storage::Value::Null));
         }
     }
     set.push(("updated_at", now().into()));
@@ -555,11 +699,7 @@ async fn delete_task(
     let t = member_task(instance, &me.id, params.get("task").unwrap_or_default()).await?;
     let s = instance.store.as_ref();
     let mut tx = s.begin().await?;
-    tx.execute(
-        "DELETE FROM tasks_checks WHERE task_id = $1",
-        &[t.id.as_str().into()],
-    )
-    .await?;
+    store::delete_task_parts(tx.as_mut(), &t.id).await?;
     tx.execute(
         "DELETE FROM tasks_items WHERE id = $1",
         &[t.id.as_str().into()],
@@ -667,6 +807,95 @@ async fn change_check(
     get_task_of(instance, &t.id).await
 }
 
+// --- Comments ---
+
+async fn comments_of(instance: &Instance, task: &str) -> Result<Response, ApiError> {
+    let list = store::comments(instance.store.as_ref(), task).await?;
+    let authors: Vec<String> = list.iter().map(|c| c.author.clone()).collect();
+    let people = people(instance, authors).await;
+    let out: Vec<Value> = list
+        .iter()
+        .map(|c| {
+            json!({
+                "id": c.id,
+                "author": c.author,
+                "authorName": people[c.author.as_str()]["name"],
+                "text": c.text,
+                "createdAt": c.created_at,
+            })
+        })
+        .collect();
+    Ok(ok(&json!({ "comments": out })))
+}
+
+async fn list_comments(
+    request: &Request,
+    params: &PathParams,
+    instance: &Arc<Instance>,
+) -> Result<Response, ApiError> {
+    let me = signed(request, instance).await?;
+    let t = member_task(instance, &me.id, params.get("task").unwrap_or_default()).await?;
+    comments_of(instance, &t.id).await
+}
+
+#[derive(Deserialize)]
+struct NewComment {
+    text: String,
+}
+
+async fn add_comment(
+    request: &Request,
+    params: &PathParams,
+    instance: &Arc<Instance>,
+) -> Result<Response, ApiError> {
+    let me = signed(request, instance).await?;
+    let t = member_task(instance, &me.id, params.get("task").unwrap_or_default()).await?;
+    let input: NewComment = body(request)?;
+    let text = clean(&input.text, 5_000);
+    if text.is_empty() {
+        return Err(ApiError::bad_request("Write the comment."));
+    }
+    let s = instance.store.as_ref();
+    let mut tx = s.begin().await?;
+    let count = tx
+        .query(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM tasks_comments WHERE task_id = $1",
+            &[t.id.as_str().into()],
+        )
+        .await?
+        .first()
+        .and_then(|r| r.int(0))
+        .unwrap_or(0);
+    if count >= store::MAX_COMMENTS {
+        return Err(ApiError::bad_request(
+            "The task has as many comments as it can hold.",
+        ));
+    }
+    // Later than the last one, so the order holds on a fast double post.
+    let last = tx
+        .query(
+            "SELECT CAST(COALESCE(MAX(created_at), 0) AS BIGINT) FROM tasks_comments WHERE task_id = $1",
+            &[t.id.as_str().into()],
+        )
+        .await?
+        .first()
+        .and_then(|r| r.int(0))
+        .unwrap_or(0);
+    tx.execute(
+        "INSERT INTO tasks_comments (id, task_id, author_id, text, created_at) VALUES ($1, $2, $3, $4, $5)",
+        &[
+            store::new_id("c").as_str().into(),
+            t.id.as_str().into(),
+            me.id.as_str().into(),
+            text.as_str().into(),
+            now().max(last + 1).into(),
+        ],
+    )
+    .await?;
+    tx.commit().await?;
+    comments_of(instance, &t.id).await
+}
+
 macro_rules! plain {
     ($name:ident, $f:ident) => {
         fn $name(
@@ -703,6 +932,8 @@ with_params!(h_change_task, change_task);
 with_params!(h_delete_task, delete_task);
 with_params!(h_add_check, add_check);
 with_params!(h_change_check, change_check);
+with_params!(h_comments, list_comments);
+with_params!(h_add_comment, add_comment);
 
 pub(crate) fn object() -> Value {
     json!({"type": "object"})
@@ -722,14 +953,16 @@ pub fn routes() -> Vec<Route> {
     vec![
         route(Method::Get, "/tasks/projects", "tasksProjects", "The projects one is a member of, and how many open tasks one has.", h_projects as ortus_core::api::Handler),
         route(Method::Post, "/tasks/projects", "tasksProjectCreate", "A new project: {name, members: [address]}.", h_new_project),
-        route(Method::Get, "/tasks/projects/:project", "tasksProject", "A project: its members and its tasks with their checklist counts.", h_project),
+        route(Method::Get, "/tasks/projects/:project", "tasksProject", "A project: its members, its labels and its tasks with their checklist counts, labels, comment counts and who finished them.", h_project),
         route(Method::Patch, "/tasks/projects/:project", "tasksProjectChange", "Renames a project, adds members by address; its owner takes members out.", h_change_project),
         route(Method::Get, "/tasks/mine", "tasksMine", "One's tasks across projects: open ones by due time, then those done in the last two weeks.", h_mine),
-        route(Method::Post, "/tasks/tasks", "tasksCreate", "A new task: {project, title, notes, assignee (address), dueAt, state, checklist, source}.", h_new_task),
+        route(Method::Post, "/tasks/tasks", "tasksCreate", "A new task: {project, title, notes, assignee (address), dueAt, state, checklist, source, labels: [name or {name, colour}]}.", h_new_task),
         route(Method::Get, "/tasks/tasks/:task", "tasksGet", "A task with its checklist.", h_task),
-        route(Method::Patch, "/tasks/tasks/:task", "tasksChange", "Changes a task; {state, before} moves it on the board.", h_change_task),
+        route(Method::Patch, "/tasks/tasks/:task", "tasksChange", "Changes a task; {state, before} moves it on the board; labels replaces its labels.", h_change_task),
         route(Method::Delete, "/tasks/tasks/:task", "tasksDelete", "Deletes a task.", h_delete_task),
         route(Method::Post, "/tasks/tasks/:task/checks", "tasksCheckAdd", "Adds a checklist item: {text}.", h_add_check),
         route(Method::Patch, "/tasks/tasks/:task/checks/:n", "tasksCheckChange", "Ticks or renames a checklist item; empty text removes it.", h_change_check),
+        route(Method::Get, "/tasks/tasks/:task/comments", "tasksComments", "A task's comments, oldest first.", h_comments),
+        route(Method::Post, "/tasks/tasks/:task/comments", "tasksCommentAdd", "Adds a comment to a task: {text}.", h_add_comment),
     ]
 }

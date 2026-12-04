@@ -2,8 +2,7 @@
 // tasks, a late one marked) and the approvals card.
 import { expect, test } from "@playwright/test";
 import en from "../src/locales/en.js";
-
-const headers = { "X-Requested-With": "ortus" };
+import { headers, newcomer } from "./people.js";
 
 async function card(page: import("@playwright/test").Page, app: string): Promise<void> {
   await page.evaluate(async (app) => {
@@ -13,20 +12,8 @@ async function card(page: import("@playwright/test").Page, app: string): Promise
   }, app);
 }
 
-/** A person of this test's own (the owner's own tasks are counted by other tests). */
-async function newcomer(owner: import("@playwright/test").Page, browser: import("@playwright/test").Browser): Promise<import("@playwright/test").Page> {
-  const email = `today-${Date.now()}-${Math.floor(Math.random() * 1e6)}@ministry.example`;
-  const invited = await owner.request.post("/api/v1/admin/users", { headers, data: { email, name: "Marek Nowak" } });
-  expect(invited.status(), await invited.text()).toBe(200);
-  const link = new URL(((await invited.json()) as { link: string }).link);
-  const page = await (await browser.newContext({ storageState: { cookies: [], origins: [] } })).newPage();
-  await page.goto(link.pathname + link.hash);
-  await expect(page).toHaveURL(/\/welcome$/);
-  return page;
-}
-
 test("the tasks card lists one's open tasks and marks a late one", async ({ page: owner, browser }) => {
-  const page = await newcomer(owner, browser);
+  const { page } = await newcomer(owner, browser);
   const me = (await (await page.request.get("/api/v1/me")).json()) as { email: string };
   const project = (await (await page.request.post("/api/v1/tasks/projects", { headers, data: { name: `Flood ${Date.now()}`, members: [] } })).json()) as { id: string };
   const title = `Check the pumps ${Date.now()}`;

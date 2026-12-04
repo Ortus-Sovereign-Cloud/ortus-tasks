@@ -585,3 +585,391 @@ fn other_apps_make_tasks_and_the_assignee_hears() {
         );
     }
 }
+
+/// The board's card data: labels per project (made by name, coloured from
+/// the palette, set and cleared on a task), comments on a task (members
+/// only; the task carries their count and the last commenter's name) and
+/// who finished a task (kept while it is done). A person who leaves takes
+/// their comments and their "done by" with them.
+#[test]
+fn labels_comments_and_who_finished() {
+    for (name, instance, _keep) in common::installations() {
+        let client = TestClient::new(ortus_core::app(Arc::clone(&instance)));
+        let olena = signed_in(&instance, "olena@ministry.example", Role::Member);
+        let marek = signed_in(&instance, "marek@ministry.example", Role::Member);
+        let sam = signed_in(&instance, "sam@ministry.example", Role::Member);
+        let id_of = |e: &str| {
+            ortus_core::runtime::block_on(ortus_core::auth::accounts::by_email(
+                instance.store.as_ref(),
+                e,
+            ))
+            .unwrap()
+            .unwrap()
+            .id
+        };
+        let (_, p) = call(
+            &client,
+            &olena,
+            "POST",
+            "/tasks/projects",
+            Some(json!({"name": "Harbour", "members": ["marek@ministry.example"]})),
+        );
+        let project = p["id"].as_str().unwrap().to_string();
+
+        // Labels: a new name makes a label, in the colour asked for or
+        // the palette's next; the same name (case aside) is the same label.
+        let (status, t) = call(
+            &client,
+            &olena,
+            "POST",
+            "/tasks/tasks",
+            Some(
+                json!({"project": project, "title": "Lintel detail at grid C4",
+                "labels": [{"name": "Structure", "colour": "blue"}, "Client", "client"]}),
+            ),
+        );
+        assert_eq!(200, status, "{name}: {t}");
+        let lintel = t["id"].as_str().unwrap().to_string();
+        let names = |v: &Value| {
+            v["labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| {
+                    format!(
+                        "{}:{}",
+                        l["name"].as_str().unwrap(),
+                        l["colour"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            vec!["Client:teal", "Structure:blue"],
+            names(&t),
+            "{name}: {t}"
+        );
+        for bad in [
+            json!({"labels": [""]}),
+            json!({"labels": [{"name": "Pink", "colour": "pink"}]}),
+            json!({"labels": (0..11).map(|i| format!("L{i}")).collect::<Vec<_>>()}),
+        ] {
+            assert_eq!(
+                400,
+                call(
+                    &client,
+                    &olena,
+                    "PATCH",
+                    &format!("/tasks/tasks/{lintel}"),
+                    Some(bad.clone())
+                )
+                .0,
+                "{name}: {bad}"
+            );
+        }
+        // Replaced; absent leaves them; [] clears them.
+        let (_, t) = call(
+            &client,
+            &marek,
+            "PATCH",
+            &format!("/tasks/tasks/{lintel}"),
+            Some(json!({"labels": ["structure", {"name": "Drawings"}]})),
+        );
+        assert_eq!(
+            vec!["Drawings:orange", "Structure:blue"],
+            names(&t),
+            "{name}: {t}"
+        );
+        let (_, t) = call(
+            &client,
+            &marek,
+            "PATCH",
+            &format!("/tasks/tasks/{lintel}"),
+            Some(json!({"title": "Lintel detail at grid C4, rev B"})),
+        );
+        assert_eq!(2, t["labels"].as_array().unwrap().len(), "{name}: {t}");
+        let (_, board) = call(
+            &client,
+            &olena,
+            "GET",
+            &format!("/tasks/projects/{project}"),
+            None,
+        );
+        assert_eq!(
+            vec!["Client", "Drawings", "Structure"],
+            board["labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            "{name}: {board}"
+        );
+        assert_eq!(
+            json!(id_of("olena@ministry.example")),
+            board["me"],
+            "{name}"
+        );
+        assert_eq!(
+            2,
+            board["tasks"][0]["labels"].as_array().unwrap().len(),
+            "{name}: {board}"
+        );
+        let (_, t) = call(
+            &client,
+            &olena,
+            "PATCH",
+            &format!("/tasks/tasks/{lintel}"),
+            Some(json!({"labels": []})),
+        );
+        assert_eq!(json!([]), t["labels"], "{name}: {t}");
+
+        // Comments: members write and read them; others see nothing.
+        assert_eq!(json!(0), t["comments"], "{name}: {t}");
+        assert!(t["lastCommenter"].is_null(), "{name}: {t}");
+        let (status, c) = call(
+            &client,
+            &olena,
+            "POST",
+            &format!("/tasks/tasks/{lintel}/comments"),
+            Some(json!({"text": "Can you check the bearing length?"})),
+        );
+        assert_eq!(200, status, "{name}: {c}");
+        let (_, c) = call(
+            &client,
+            &marek,
+            "POST",
+            &format!("/tasks/tasks/{lintel}/comments"),
+            Some(json!({"text": "150 mm each side. Drawing updated."})),
+        );
+        let list = c["comments"].as_array().unwrap();
+        assert_eq!(2, list.len(), "{name}: {c}");
+        assert_eq!(
+            json!("150 mm each side. Drawing updated."),
+            list[1]["text"],
+            "{name}"
+        );
+        assert_eq!(
+            json!(id_of("marek@ministry.example")),
+            list[1]["author"],
+            "{name}"
+        );
+        assert!(list[1]["authorName"].is_string(), "{name}: {c}");
+        assert_eq!(
+            400,
+            call(
+                &client,
+                &marek,
+                "POST",
+                &format!("/tasks/tasks/{lintel}/comments"),
+                Some(json!({"text": "  "}))
+            )
+            .0,
+            "{name}"
+        );
+        for (method, body) in [("GET", None), ("POST", Some(json!({"text": "Hello"})))] {
+            assert_eq!(
+                404,
+                call(
+                    &client,
+                    &sam,
+                    method,
+                    &format!("/tasks/tasks/{lintel}/comments"),
+                    body
+                )
+                .0,
+                "{name}: {method}"
+            );
+        }
+        let (_, board) = call(
+            &client,
+            &olena,
+            "GET",
+            &format!("/tasks/projects/{project}"),
+            None,
+        );
+        let card = &board["tasks"][0];
+        let marek_name = board["people"][id_of("marek@ministry.example")]["name"].clone();
+        assert!(marek_name.is_string(), "{name}: {board}");
+        assert_eq!(
+            (
+                json!(2),
+                marek_name.clone(),
+                json!(id_of("marek@ministry.example"))
+            ),
+            (
+                card["comments"].clone(),
+                card["lastCommenter"].clone(),
+                card["lastCommenterId"].clone()
+            ),
+            "{name}: {card}"
+        );
+        let (_, one) = call(
+            &client,
+            &olena,
+            "GET",
+            &format!("/tasks/tasks/{lintel}"),
+            None,
+        );
+        assert_eq!(json!(2), one["comments"], "{name}: {one}");
+        assert_eq!(marek_name, one["lastCommenter"], "{name}: {one}");
+
+        // Who finished it: kept while it is done, gone when it is reopened.
+        let (_, done) = call(
+            &client,
+            &marek,
+            "PATCH",
+            &format!("/tasks/tasks/{lintel}"),
+            Some(json!({"state": "done"})),
+        );
+        assert_eq!(
+            json!(id_of("marek@ministry.example")),
+            done["doneBy"],
+            "{name}: {done}"
+        );
+        assert!(done["doneAt"].is_i64(), "{name}: {done}");
+        let (_, board) = call(
+            &client,
+            &olena,
+            "GET",
+            &format!("/tasks/projects/{project}"),
+            None,
+        );
+        assert!(
+            board["people"][id_of("marek@ministry.example")]["name"].is_string(),
+            "{name}: {board}"
+        );
+        let (_, again) = call(
+            &client,
+            &olena,
+            "PATCH",
+            &format!("/tasks/tasks/{lintel}"),
+            Some(json!({"state": "waiting"})),
+        );
+        assert!(
+            again["doneBy"].is_null() && again["doneAt"].is_null(),
+            "{name}: {again}"
+        );
+        // Made done: by its maker. The newest done goes to the top of Done.
+        let (_, survey) = call(
+            &client,
+            &olena,
+            "POST",
+            "/tasks/tasks",
+            Some(json!({"project": project, "title": "Site survey upload", "state": "done"})),
+        );
+        assert_eq!(
+            json!(id_of("olena@ministry.example")),
+            survey["doneBy"],
+            "{name}: {survey}"
+        );
+        call(
+            &client,
+            &marek,
+            "PATCH",
+            &format!("/tasks/tasks/{lintel}"),
+            Some(json!({"state": "done"})),
+        );
+        let (_, board) = call(
+            &client,
+            &olena,
+            "GET",
+            &format!("/tasks/projects/{project}"),
+            None,
+        );
+        let done: Vec<&str> = board["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["state"] == "done")
+            .map(|t| t["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            vec!["Lintel detail at grid C4, rev B", "Site survey upload"],
+            done,
+            "{name}"
+        );
+        // Within Done, without a place: its end, as in any column.
+        call(
+            &client,
+            &olena,
+            "PATCH",
+            &format!("/tasks/tasks/{lintel}"),
+            Some(json!({"state": "done"})),
+        );
+        let (_, board) = call(
+            &client,
+            &olena,
+            "GET",
+            &format!("/tasks/projects/{project}"),
+            None,
+        );
+        let done: Vec<&str> = board["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|t| t["state"] == "done")
+            .map(|t| t["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            vec!["Site survey upload", "Lintel detail at grid C4, rev B"],
+            done,
+            "{name}"
+        );
+
+        // Marek leaves: his comments and his "done by" go.
+        let marek_id = id_of("marek@ministry.example");
+        ortus_core::runtime::block_on(async {
+            let mut tx = instance.store.begin().await.unwrap();
+            for app in instance.apps.iter() {
+                app.forget_user(
+                    tx.as_mut(),
+                    &marek_id,
+                    &ortus_core::retention::Rules::default(),
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+        });
+        let (_, after) = call(
+            &client,
+            &olena,
+            "GET",
+            &format!("/tasks/tasks/{lintel}"),
+            None,
+        );
+        assert!(after["doneBy"].is_null(), "{name}: {after}");
+        assert_eq!(json!(1), after["comments"], "{name}: {after}");
+        let (_, c) = call(
+            &client,
+            &olena,
+            "GET",
+            &format!("/tasks/tasks/{lintel}/comments"),
+            None,
+        );
+        assert_eq!(1, c["comments"].as_array().unwrap().len(), "{name}: {c}");
+
+        // A deleted task takes its comments and labels with it.
+        assert_eq!(
+            200,
+            call(
+                &client,
+                &olena,
+                "DELETE",
+                &format!("/tasks/tasks/{lintel}"),
+                None
+            )
+            .0,
+            "{name}"
+        );
+        for table in ["tasks_comments", "tasks_item_labels"] {
+            let left = ortus_core::runtime::block_on(instance.store.query(
+                &format!("SELECT COUNT(*) FROM {table} WHERE task_id = $1"),
+                &[lintel.as_str().into()],
+            ))
+            .unwrap();
+            assert_eq!(Some(0), left[0].int(0), "{name}: {table}");
+        }
+    }
+}
