@@ -48,7 +48,10 @@ fn assemble(store: Arc<dyn AsyncStore>, files: Files) -> Arc<Instance> {
         0,
     ))
     .unwrap();
-    let config = Config::load(None, &|_| None).unwrap();
+    let config = Config::load(None, &|name| {
+        (name == "ORTUS_APPS_OFF").then(|| "none".to_string())
+    })
+    .unwrap();
     Instance::assemble(config, store, Arc::new(files), apps, Keyring::for_tests())
 }
 

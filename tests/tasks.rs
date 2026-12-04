@@ -284,6 +284,26 @@ fn a_project_board_with_tasks_people_and_checklists() {
             ),
             "{name}: {mine}"
         );
+        // The start page (core's Today): the road task, due within the hour.
+        let (_, today) = call(&client, &marek, "GET", "/today", None);
+        let task = today["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "task")
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            json!("Close road R-12 and divert traffic"),
+            task["title"],
+            "{name}: {today}"
+        );
+        assert_eq!(
+            json!("Flood response 2026"),
+            task["detail"],
+            "{name}: {today}"
+        );
+        assert!(task["due"].is_i64(), "{name}: {today}");
         let (_, projects) = call(&client, &marek, "GET", "/tasks/projects", None);
         assert_eq!(json!(1), projects["mine"], "{name}: {projects}");
 

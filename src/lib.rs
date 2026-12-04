@@ -12,6 +12,7 @@ pub mod pades;
 pub mod records;
 pub mod service;
 pub mod store;
+pub mod today;
 
 use std::sync::Arc;
 
@@ -39,6 +40,15 @@ impl App for Tasks {
 
     fn migrations(&self) -> &'static [Migration] {
         store::MIGRATIONS
+    }
+
+    fn today<'a>(
+        &'a self,
+        instance: &'a Instance,
+        user: &'a str,
+        now: i64,
+    ) -> BoxFuture<'a, Result<ortus_core::today::Today, String>> {
+        Box::pin(today::today(instance, user, now))
     }
 
     fn provide(&self, instance: &Arc<Instance>, services: &ortus_core::services::Services) {
