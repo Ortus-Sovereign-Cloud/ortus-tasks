@@ -29,9 +29,22 @@ fn openssl_verifies(pdf: &[u8], ca_pem: &str, dir: &std::path::Path) -> bool {
             .chunks(2)
             .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
             .collect();
-        while der.last() == Some(&0) {
-            der.pop();
-        }
+        // The placeholder is zero-padded: cut at the length the DER header
+        // gives (stripping trailing zeros would also cut a signature that
+        // happens to end in a zero byte).
+        let (head, len) = match der[1] {
+            l if l < 0x80 => (2, usize::from(l)),
+            l => {
+                let n = usize::from(l & 0x7f);
+                (
+                    2 + n,
+                    der[2..2 + n]
+                        .iter()
+                        .fold(0, |a, b| a << 8 | usize::from(*b)),
+                )
+            }
+        };
+        der.truncate(head + len);
         let mut data = text[..v[1]].to_vec();
         data.extend_from_slice(&text[v[2]..v[2] + v[3]]);
         let (sig, content, ca) = (
