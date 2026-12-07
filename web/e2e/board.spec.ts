@@ -34,10 +34,12 @@ test("a project board", async ({ page }) => {
     await d.getByRole("button", { name: en.save }).click();
     await expect(d).toBeHidden();
   };
+  // Days as the browser counts them: it runs in UTC (playwright.config.ts),
+  // so near midnight the test machine's own day can be another one.
   const today = new Date();
   const at = (days: number, hour: number) => {
-    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + days, hour, 0);
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00`;
+    const d = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() + days, hour, 0));
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}T${String(hour).padStart(2, "0")}:00`;
   };
   await add("Book 6 buses for evacuation", { who: "olena@ministry.example", due: at(3, 12) });
   await add("Close road R-12 and divert traffic", { who: "olena@ministry.example", due: at(0, 17), checklist: "Barriers at both ends\nSigns for the detour\nTell the police\nRadio announcement" });
